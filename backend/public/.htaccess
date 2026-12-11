@@ -1,0 +1,11 @@
+# DelLearn API — satu-satunya folder backend yang boleh diakses lewat browser
+# (membuka kembali "Require all denied" dari backend/.htaccess khusus untuk folder ini).
+Require all granted
+Options -Indexes
+
+# Semua alamat yang bukan file nyata diteruskan ke index.php (front controller).
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteRule ^ index.php [QSA,L]
+</IfModule>

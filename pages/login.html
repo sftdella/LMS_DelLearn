@@ -7,7 +7,7 @@
     <title>Masuk — DelLearn</title>
     <link rel="stylesheet" href="../assets/css/style.css">
 </head>
-<!-- Login simulasi (frontend saja): akun demo & session disimpan di browser, bukan keamanan server -->
+<!-- Login lewat backend (POST /auth/login): password diperiksa server, session berupa cookie HttpOnly -->
 <body data-page="login" class="login-page">
     <main class="login-main">
         <section class="card login-card" aria-labelledby="login-title">
@@ -46,30 +46,12 @@
                 <button type="submit" class="btn btn-primary login-submit"><span class="icon i-lock" aria-hidden="true"></span>Masuk</button>
             </form>
 
-            <!-- Akun demo: klik untuk mengisi form (tidak membuat akun baru) -->
-            <section class="demo-box" aria-labelledby="demo-title">
-                <p class="demo-title" id="demo-title">Demo Login DelLearn</p>
-                <div class="demo-list">
-                    <button type="button" class="demo-akun" data-demo="admin">
-                        <span class="demo-role">Admin</span>
-                        <span class="demo-cred">Email: admin@dellearn.id · Password: admin123</span>
-                    </button>
-                    <button type="button" class="demo-akun" data-demo="pengajar">
-                        <span class="demo-role">Pengajar</span>
-                        <span class="demo-cred">Email: pengajar@dellearn.id · Password: guru123</span>
-                    </button>
-                    <button type="button" class="demo-akun" data-demo="peserta">
-                        <span class="demo-role">Peserta</span>
-                        <span class="demo-cred">Email: peserta@dellearn.id · Password: siswa123</span>
-                    </button>
-                </div>
-            </section>
-
-            <p class="login-note">Login ini simulasi frontend untuk keperluan tugas, bukan sistem keamanan sungguhan.</p>
+            <p class="login-note">Akun dibuat oleh Admin DelLearn. Hubungi Admin bila belum memiliki akun atau lupa password.</p>
             <noscript><p class="login-note">Aktifkan JavaScript untuk masuk ke DelLearn.</p></noscript>
         </section>
     </main>
 
+    <script src="../assets/js/api.js"></script>
     <script src="../assets/js/script.js"></script>
 </body>
 </html>

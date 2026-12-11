@@ -1,0 +1,10 @@
+# Lindungi backend bila project disajikan Apache.
+# SEMUA isi backend/ ditolak. Satu-satunya pengecualian: backend/public/.htaccess membuka kembali folder public/.
+# Aturan berbasis FOLDER (bukan pola URL), sehingga tidak dapat dilewati dengan PATH_INFO
+# (mis. .../src/bootstrap.php/backend/public), huruf besar (/BACKEND/...), atau encoding URL.
+Require all denied
+
+# File berawalan titik (.env, .htaccess, .env.example) selalu ditolak, juga di dalam public/
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>

@@ -2457,6 +2457,7 @@ function readStorage() {
 }
 
 function writeStorage(list) {
+    cegahTulisLokal('kelas');
     kelasMemory = copyData(list);
     try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
@@ -2467,6 +2468,9 @@ function writeStorage(list) {
 
 // Data kelas seperti tersimpan (dari localStorage; bila kosong, pakai data awal)
 function getKelasTersimpan() {
+    if (modeServer()) {
+        return copyData(dataServer.kelas);
+    }
     const stored = readStorage();
     if (Array.isArray(stored)) {
         return stored;
@@ -2481,6 +2485,10 @@ function getKelasTersimpan() {
 // nama pengajar selalu diambil dari data pengajar terbaru (lewat pengajarId).
 // Untuk Pengajar & Peserta yang login, hanya kelas miliknya yang dikembalikan (lihat filterKelasMenurutRole).
 function getAllKelas() {
+    // Mode server: jumlah peserta, nama pengajar & pembatasan per role sudah dihitung server (GET /kelas)
+    if (modeServer()) {
+        return copyData(dataServer.kelas);
+    }
     const jumlah = hitungPesertaPerKelas();
     const pengajarList = getAllPengajar();
     return filterKelasMenurutRole(getKelasTersimpan().map(kelas => {
@@ -2662,6 +2670,7 @@ function readKoleksi(nama) {
 // Hasil false hanya bila penyimpanan browser PENUH (data tidak tersimpan; mis. file lampiran terlalu banyak).
 // Bila localStorage tidak tersedia sama sekali, data tetap ada di memori selama halaman terbuka (hasil true).
 function writeKoleksi(nama, list) {
+    cegahTulisLokal(nama);
     try {
         window.localStorage.setItem(STORAGE_KEYS[nama], JSON.stringify(list));
     } catch (error) {
@@ -2677,6 +2686,10 @@ function writeKoleksi(nama, list) {
 const PESAN_PENYIMPANAN_PENUH = 'Penyimpanan browser penuh, data belum tersimpan. Gunakan file yang lebih kecil atau hapus lampiran/file yang tidak dipakai.';
 
 function getKoleksi(nama) {
+    // Mode server: hanya data dari API (koleksi yang tidak dimuat halaman ini = kosong, bukan data bawaan)
+    if (modeServer()) {
+        return copyData(dataServer.koleksi[nama] || []);
+    }
     const stored = readKoleksi(nama);
     if (Array.isArray(stored)) {
         return stored;
@@ -2685,6 +2698,487 @@ function getKoleksi(nama) {
         return copyData(koleksiMemory[nama]);
     }
     return DATA_AWAL[nama]();
+}
+
+/* =========================
+   2B. DATA DARI SERVER (Milestone 8)
+   Halaman yang sudah terhubung ke backend (HALAMAN_SERVER) memuat datanya dari API ke memori SEBELUM
+   halaman disiapkan. Getter lama (getAllKelas, getKoleksi, hariIni, getBarisRekap) membaca memori ini,
+   sehingga kode tampilan tetap sinkron. Setiap perubahan dikirim ke API, lalu data yang terdampak dimuat
+   ulang dari server — tampilan selalu sama dengan isi database. Selama mode server aktif, localStorage
+   TIDAK dibaca dan TIDAK ditulis (data lama tetap utuh untuk migrasi).
+========================= */
+
+const dataServer = { aktif: false, kelas: [], koleksi: {}, hariIni: null, rekap: [], dashboard: null, pengumpulan: null, pemantauan: null,
+    nilaiSaya: null, percobaan: null };
+
+function modeServer() {
+    return dataServer.aktif;
+}
+
+// Penjaga: halaman mode server tidak boleh menulis data ke localStorage (galat program, bukan galat pengguna)
+function cegahTulisLokal(nama) {
+    if (modeServer()) {
+        throw new Error(`Data "${nama}" halaman ini dikelola server; penyimpanan ke localStorage ditolak.`);
+    }
+}
+
+// Galat saat memuat data dari server (pesan dari server atau galat jaringan)
+class GalatServer extends Error {}
+
+async function ambilServer(path, kunci = null) {
+    const hasil = await DelLearnApi.get(path);
+    if (!hasil.ok) {
+        throw new GalatServer(hasil.pesan);
+    }
+    return kunci ? hasil.data[kunci] : hasil.data;
+}
+
+// ?id= / ?kelas= sebagai ID angka; null bila kosong / bukan angka
+function idDariUrl(nama) {
+    const nilai = new URLSearchParams(window.location.search).get(nama);
+    return nilai && /^\d+$/.test(nilai) ? Number(nilai) : null;
+}
+
+// GET /evaluasi berisi semua jenis → koleksi lama: evaluasi (pretest/aktivitas/latihan), kuis, to (TO PTS/PAS)
+function simpanEvaluasiServer(list) {
+    dataServer.koleksi.evaluasi = list.filter(e => ['pretest', 'aktivitas', 'latihan'].includes(e.jenisEvaluasi));
+    dataServer.koleksi.kuis = list.filter(e => e.jenisEvaluasi === 'kuis');
+    dataServer.koleksi.to = list.filter(e => e.jenisEvaluasi === 'tryout');
+}
+
+// Evaluasi lengkap (GET /evaluasi/{id}, staf) → bentuk objek lama:
+// - TO yang soalnya masih bawaan bank (tersusun false): soal disimpan di soalBank (getSoalTO), bukan soal → label "dari bank";
+// - kartu Pilih Gambar: gambar unggahan ditampilkan lewat URL berizin /berkas/{id} (lihat adalahGambarKartu).
+function petakanEvaluasiServer(e) {
+    const x = { ...e };
+    if (x.jenisEvaluasi === 'tryout' && x.tersusun === false) {
+        x.soalBank = x.soal || [];
+        delete x.soal;
+    } else if (!Array.isArray(x.soal)) {
+        x.soal = [];
+    }
+    if (x.jenisEvaluasi === 'aktivitas' && x.tipe === 'image_selection' && x.konten && Array.isArray(x.konten.pilihan)) {
+        x.konten = {
+            ...x.konten,
+            pilihan: x.konten.pilihan.map(p => ({
+                gambar: p.gambarId ? DelLearnApi.urlBerkas(p.gambarUrl || `/berkas/${p.gambarId}`) : p.gambar,
+                label: p.label,
+                benar: p.benar,
+            })),
+        };
+    }
+    return x;
+}
+
+// Daftar evaluasi satu jenis + isi lengkap tiap item (soal, kunci, konten aktivitas) — dipakai halaman kelola
+async function muatEvaluasiLengkap(jenis) {
+    const list = await ambilServer(`/evaluasi?jenis=${jenis}`, 'evaluasi');
+    const lengkap = await Promise.all(list.map(e => ambilServer(`/evaluasi/${e.id}`, 'evaluasi')));
+    simpanEvaluasiServer(lengkap.map(petakanEvaluasiServer));
+}
+
+// ---- Peserta (Tahap 5) ----
+// Item belajar dari sudut pandang peserta: "hasil" (status pengerjaan MILIKNYA, dihitung server) disimpan sebagai statusSaya
+function petakanItemPeserta(x) {
+    const { hasil, ...item } = x;
+    return { ...item, statusSaya: hasil || null };
+}
+
+// Data belajar peserta → koleksi lama yang dibaca halaman Peserta:
+// evaluasi/kuis/to (+ statusSaya & akses), modul (+ progresmodul miliknya), tugas (+ hasil = pengumpulan miliknya)
+function simpanBelajarPeserta({ evaluasi, modul, tugas }) {
+    const user = getCurrentUser();
+    const pesertaId = user ? user.pesertaId : null;
+    if (evaluasi) {
+        simpanEvaluasiServer(evaluasi.map(petakanItemPeserta));
+    }
+    if (modul) {
+        dataServer.koleksi.modul = modul;
+        dataServer.koleksi.progresmodul = modul.filter(m => m.progres).map(m => ({ pesertaId, modulId: m.id, ...m.progres }));
+    }
+    if (tugas) {
+        dataServer.koleksi.tugas = tugas;
+        dataServer.koleksi.hasil = tugas.filter(t => t.pengumpulanSaya).map(t => ({
+            ...t.pengumpulanSaya, jenis: 'tugas', itemId: t.id, lampiran: t.pengumpulanSaya.file,
+        }));
+    }
+}
+
+// Satu evaluasi ?id= untuk peserta (tanpa soal & kunci) + percobaan yang relevan:
+// aktivitas → percobaan terakhir yang sudah dikirim (ringkasan); lainnya → percobaan berjalan, atau yang terakhir selesai.
+// Bukan haknya (kelas lain / belum terbit) → koleksi kosong → halaman "tidak ditemukan".
+async function muatEvaluasiPeserta() {
+    simpanEvaluasiServer([]);
+    dataServer.percobaan = null;
+    const id = idDariUrl('id');
+    if (!id) {
+        return null;
+    }
+    const hasil = await DelLearnApi.get(`/evaluasi/${id}`);
+    if (!hasil.ok) {
+        if (hasil.status === 403 || hasil.status === 404) {
+            return null;
+        }
+        throw new GalatServer(hasil.pesan);
+    }
+    const e = petakanItemPeserta(hasil.data.evaluasi);
+    simpanEvaluasiServer([e]);
+    const s = e.statusSaya || {};
+    const pcId = e.jenisEvaluasi === 'aktivitas' ? s.terakhirId : (s.aktifId || s.terakhirId);
+    if (pcId) {
+        dataServer.percobaan = await ambilServer(`/percobaan/${pcId}`, 'percobaan');
+    }
+    return e;
+}
+
+// Pemuat data per bagian. Urutan antar-bagian diatur HALAMAN_SERVER (pertemuan & detailKelas butuh kelas).
+const PEMUAT_SERVER = {
+    // Daftar mapel dari database menggantikan daftar tetap MAPEL_OPTIONS (bentuk sama: nama, kode, ikon)
+    mapel: async () => {
+        const list = await ambilServer('/mapel', 'mapel');
+        MAPEL_OPTIONS.splice(0, MAPEL_OPTIONS.length, ...list.map(m => ({ nama: m.nama, kode: m.kode, icon: m.ikon })));
+    },
+    kelas: async () => {
+        dataServer.kelas = await ambilServer('/kelas', 'kelas');
+    },
+    pengajar: async () => {
+        dataServer.koleksi.pengajar = await ambilServer('/pengajar', 'pengajar');
+    },
+    peserta: async () => {
+        dataServer.koleksi.peserta = await ambilServer('/peserta', 'peserta');
+    },
+    // Pertemuan semua kelas yang terlihat + tanggal hari ini menurut server (dasar status otomatis & jadwal)
+    pertemuan: async () => {
+        const hasil = await Promise.all(dataServer.kelas.map(k => ambilServer(`/kelas/${k.id}/pertemuan`)));
+        dataServer.koleksi.pertemuan = hasil.flatMap(h => h.pertemuan);
+        if (hasil.length) {
+            dataServer.hariIni = hasil[0].hariIni;
+        }
+    },
+    evaluasi: async () => {
+        simpanEvaluasiServer(await ambilServer('/evaluasi', 'evaluasi'));
+    },
+    modul: async () => {
+        dataServer.koleksi.modul = await ambilServer('/modul', 'modul');
+    },
+    tugas: async () => {
+        dataServer.koleksi.tugas = await ambilServer('/tugas', 'tugas');
+    },
+    rekap: async () => {
+        dataServer.rekap = (await ambilServer('/rekap-nilai')).baris;
+    },
+    dashboard: async () => {
+        dataServer.dashboard = await ambilServer('/dashboard');
+        // Dashboard Admin berisi data kelas lengkap; Dashboard Pengajar berisi kartu ringkas (kelas dimuat lewat GET /kelas)
+        if (dataServer.dashboard.role === 'admin') {
+            dataServer.kelas = dataServer.dashboard.kelas || [];
+        }
+    },
+    // Halaman Pretest/Aktivitas/Latihan (?jenis=), Kuis, TO PTS/PAS: daftar lengkap satu jenis
+    evaluasiHalaman: () => {
+        const jenis = new URLSearchParams(window.location.search).get('jenis');
+        return muatEvaluasiLengkap(JENIS_EVALUASI[jenis] ? jenis : 'pretest');
+    },
+    kuisLengkap: () => muatEvaluasiLengkap('kuis'),
+    toLengkap: () => muatEvaluasiLengkap('tryout'),
+    // Satu item ?id= (Kelola Soal, pratinjau, pemantauan). Tidak ada / bukan kelasnya → koleksi kosong → "tidak ditemukan"
+    evaluasiItem: async () => {
+        simpanEvaluasiServer([]);
+        const id = idDariUrl('id');
+        if (!id) {
+            return;
+        }
+        const hasil = await DelLearnApi.get(`/evaluasi/${id}`);
+        if (!hasil.ok) {
+            if (hasil.status === 403 || hasil.status === 404) {
+                return;
+            }
+            throw new GalatServer(hasil.pesan);
+        }
+        simpanEvaluasiServer([petakanEvaluasiServer(hasil.data.evaluasi)]);
+    },
+    // Pratinjau aktivitas (staf): item lengkap + daftar aktivitas sepertemuan (tanpa konten) untuk langkah & "berikutnya"
+    aktivitasPratinjau: async () => {
+        await PEMUAT_SERVER.evaluasiItem();
+        const e = dataServer.koleksi.evaluasi[0];
+        if (!e || e.jenisEvaluasi !== 'aktivitas' || !e.pertemuanId) {
+            return;
+        }
+        const lain = await ambilServer(`/evaluasi?jenis=aktivitas&pertemuanId=${e.pertemuanId}`, 'evaluasi');
+        simpanEvaluasiServer(lain.map(x => (x.id === e.id ? e : petakanEvaluasiServer(x))));
+    },
+    // Pemantauan ?jenis=&id= → dataServer.pemantauan { jenis, item, statusList, baris, ringkasan } (403/404 → null)
+    pemantauan: async () => {
+        dataServer.pemantauan = null;
+        const jenis = new URLSearchParams(window.location.search).get('jenis');
+        const id = idDariUrl('id');
+        if (!id || !JENIS_PEMANTAUAN[jenis]) {
+            return;
+        }
+        const ambil = async path => {
+            const h = await DelLearnApi.get(path);
+            if (!h.ok && h.status !== 403 && h.status !== 404) {
+                throw new GalatServer(h.pesan);
+            }
+            return h.ok ? h.data : null;
+        };
+        if (jenis === 'tugas') {
+            const d = await ambil(`/tugas/${id}/pengumpulan`);
+            if (d) {
+                dataServer.pemantauan = {
+                    jenis, item: d.tugas, statusList: d.statusPemantauan || STATUS_PEMANTAUAN.tugas, ringkasan: d.ringkasan,
+                    baris: d.baris.map(b => ({
+                        peserta: b.peserta, kelasId: b.kelasId, status: b.statusPemantauan, pindahKelas: b.pindahKelas,
+                        nilai: b.pengumpulan && b.pengumpulan.status === 'Dinilai' ? b.pengumpulan.nilai : null,
+                        rekam: b.pengumpulan ? { ...b.pengumpulan, lampiran: b.pengumpulan.file } : null,
+                    })),
+                };
+            }
+            return;
+        }
+        if (jenis === 'modul') {
+            const [m, d] = await Promise.all([ambil(`/modul/${id}`), ambil(`/modul/${id}/progres`)]);
+            if (m && d) {
+                dataServer.pemantauan = {
+                    jenis, item: m.modul, statusList: d.statusList, ringkasan: d.ringkasan,
+                    baris: d.baris.map(b => ({
+                        peserta: b.peserta, kelasId: b.kelasId, status: b.status, pindahKelas: b.pindahKelas, nilai: null,
+                        rekam: b.status === 'Belum Membuka' ? null : { status: b.status, dibuka: b.dibuka, selesai: b.selesai },
+                    })),
+                };
+            }
+            return;
+        }
+        const [e, d] = await Promise.all([ambil(`/evaluasi/${id}`), ambil(`/evaluasi/${id}/pemantauan`)]);
+        if (!e || !d || e.evaluasi.jenisEvaluasi !== jenis) {
+            return;
+        }
+        dataServer.pemantauan = {
+            jenis, item: petakanEvaluasiServer(e.evaluasi), statusList: d.statusList, ringkasan: d.ringkasan,
+            baris: d.baris.map(b => {
+                const t = b.terakhir;
+                const hasil = t && t.hasil;
+                // Aktivitas: hanya percobaan yang sudah selesai dihitung (status "Selesai")
+                const ada = t && !(jenis === 'aktivitas' && b.status === 'Belum Mengerjakan');
+                return {
+                    peserta: b.peserta, kelasId: b.kelasId, status: b.status, pindahKelas: b.pindahKelas, nilai: b.nilai,
+                    rekam: ada ? {
+                        percobaanId: t.percobaanId, status: t.status === 'Selesai' ? 'Selesai' : 'Sedang dikerjakan',
+                        mulai: t.mulai, selesai: t.selesai, percobaan: b.percobaan,
+                        skor: hasil ? hasil.skor : null, skorTerakhir: hasil ? hasil.skor : null, skorTerbaik: b.nilai,
+                        benar: hasil ? hasil.benar : null, salah: hasil ? hasil.salah : null, kosong: hasil ? hasil.kosong : null,
+                        total: hasil ? hasil.total : null, durasiTerakhir: hasil ? hasil.durasiDetik : null,
+                    } : null,
+                };
+            }),
+        };
+    },
+    // Pengumpulan & penilaian tugas ?id= (tugas lain / tidak ada → null → halaman "tidak ditemukan")
+    pengumpulan: async () => {
+        dataServer.pengumpulan = null;
+        const id = idDariUrl('id');
+        if (!id) {
+            return;
+        }
+        const hasil = await DelLearnApi.get(`/tugas/${id}/pengumpulan`);
+        if (!hasil.ok) {
+            if (hasil.status === 403 || hasil.status === 404) {
+                return;
+            }
+            throw new GalatServer(hasil.pesan);
+        }
+        const d = hasil.data;
+        // Bentuk getPengumpulanTugas(): baris.hasil = pengumpulan (file jawaban = lampiran)
+        dataServer.pengumpulan = {
+            tugas: d.tugas,
+            ringkasan: d.ringkasan,
+            baris: d.baris.map(b => ({ peserta: b.peserta, status: b.status, pindahKelas: b.pindahKelas,
+                hasil: b.pengumpulan ? { ...b.pengumpulan, lampiran: b.pengumpulan.file } : null })),
+        };
+    },
+    // Detail Kelas: hanya data kelas ?id= (kelas yang tidak terlihat → halaman menampilkan "tidak ditemukan")
+    detailKelas: async () => {
+        const id = idDariUrl('id');
+        const kelas = dataServer.kelas.find(k => k.id === id);
+        if (!kelas) {
+            return;
+        }
+        const q = `?kelasId=${id}`;
+        const [peserta, pertemuan, evaluasi, modul, tugas, rekap, pengajar] = await Promise.all([
+            ambilServer(`/kelas/${id}/peserta`, 'peserta'),
+            ambilServer(`/kelas/${id}/pertemuan`),
+            ambilServer(`/evaluasi${q}`, 'evaluasi'),
+            ambilServer(`/modul${q}`, 'modul'),
+            ambilServer(`/tugas${q}`, 'tugas'),
+            ambilServer(`/rekap-nilai${q}`),
+            kelas.pengajarId !== null ? ambilServer(`/pengajar/${kelas.pengajarId}`, 'pengajar') : null,
+        ]);
+        Object.assign(dataServer.koleksi, { peserta, pertemuan: pertemuan.pertemuan, modul, tugas, pengajar: pengajar ? [pengajar] : [] });
+        dataServer.hariIni = pertemuan.hariIni;
+        simpanEvaluasiServer(evaluasi);
+        dataServer.rekap = rekap.baris;
+    },
+    // ---- Peserta (Tahap 5): server menyaring data sesuai kelas peserta & menghitung status miliknya ----
+    belajar: async () => {
+        const [evaluasi, modul, tugas] = await Promise.all([
+            ambilServer('/evaluasi', 'evaluasi'), ambilServer('/modul', 'modul'), ambilServer('/tugas', 'tugas'),
+        ]);
+        simpanBelajarPeserta({ evaluasi, modul, tugas });
+    },
+    // Halaman TO PTS/PAS peserta: waktu selesai pengerjaan (riwayat percobaan miliknya)
+    toSaya: async () => {
+        const jenis = document.body.dataset.jenis === 'PAS' ? 'PAS' : 'PTS';
+        const to = (dataServer.koleksi.to || []).find(t => t.jenis === jenis);
+        if (!to || !to.statusSaya || !to.statusSaya.terakhirId) {
+            return;
+        }
+        const d = await ambilServer(`/tryout/${to.id}`, 'tryout');
+        const akhir = (d.riwayat || []).find(r => r.percobaanId === to.statusSaya.terakhirId);
+        to.statusSaya = { ...to.statusSaya, selesai: akhir ? akhir.selesai : null };
+    },
+    nilaiSaya: async () => {
+        dataServer.nilaiSaya = await ambilServer('/nilai-saya');
+    },
+    // Pengerjaan Pretest/Latihan/Kuis/TO (kerjakan.html) oleh peserta
+    kerjaPeserta: async () => {
+        await muatEvaluasiPeserta();
+    },
+    // Aktivitas Interaktif (aktivitas.html) oleh peserta: item + aktivitas sepertemuan (langkah & "berikutnya")
+    aktivitasPeserta: async () => {
+        const e = await muatEvaluasiPeserta();
+        if (!e || e.jenisEvaluasi !== 'aktivitas' || !e.pertemuanId) {
+            return;
+        }
+        const lain = await ambilServer(`/evaluasi?jenis=aktivitas&pertemuanId=${e.pertemuanId}`, 'evaluasi');
+        simpanEvaluasiServer(lain.map(x => (x.id === e.id ? e : petakanItemPeserta(x))));
+    },
+};
+
+// Halaman yang sudah terhubung ke backend → bagian data yang dimuat (per tahap; satu tahap dimuat bersamaan)
+const HALAMAN_SERVER = {
+    'dashboard': [['dashboard']],
+    'data-kelas': [['mapel', 'kelas']],
+    'form-kelas': [['mapel', 'kelas', 'pengajar']],
+    'data-peserta': [['kelas', 'peserta']],
+    'data-pengajar': [['mapel', 'kelas', 'pengajar']],
+    'pertemuan': [['kelas', 'evaluasi', 'modul', 'tugas'], ['pertemuan']],
+    'detail-kelas': [['kelas'], ['detailKelas']],
+    'rekap-nilai': [['kelas', 'rekap']],
+    // Tahap 4 — Pengajar (halaman staf dipakai bersama Admin)
+    'dashboard-pengajar': [['dashboard', 'kelas'], ['pertemuan']],
+    'modul': [['kelas', 'modul'], ['pertemuan']],
+    'tugas': [['kelas', 'tugas'], ['pertemuan']],
+    'pengumpulan-tugas': [['kelas', 'pengumpulan'], ['pertemuan']],
+    'evaluasi': [['kelas', 'evaluasiHalaman'], ['pertemuan']],
+    'kuis': [['kelas', 'kuisLengkap'], ['pertemuan']],
+    'to-pts': [['kelas', 'toLengkap'], ['pertemuan']],
+    'to-pas': [['kelas', 'toLengkap'], ['pertemuan']],
+    'kelola-soal': [['kelas', 'evaluasiItem'], ['pertemuan']],
+    // Pratinjau staf (Peserta memakai halaman yang sama untuk mengerjakan → HALAMAN_SERVER_PESERTA)
+    'pemantauan': [['kelas', 'pemantauan'], ['pertemuan']],
+    'kerjakan': [['kelas', 'evaluasiItem'], ['pertemuan']],
+    'aktivitas': [['kelas', 'aktivitasPratinjau'], ['pertemuan']],
+    // Tahap 5 — Peserta ('peserta' = data dirinya sendiri; dasar getKonteksPeserta)
+    'dashboard-peserta': [['dashboard', 'kelas', 'peserta'], ['pertemuan']],
+    'kelas-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'pertemuan-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'modul-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'baca-modul': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'aktivitas-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'latihan-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'kuis-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'tugas-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan']],
+    'to-pts-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan', 'toSaya']],
+    'to-pas-saya': [['kelas', 'peserta', 'belajar'], ['pertemuan', 'toSaya']],
+    'nilai-saya': [['kelas', 'peserta', 'nilaiSaya']],
+};
+
+// Halaman bersama staf & Peserta: Peserta memuat data pengerjaannya sendiri (bukan data pratinjau staf)
+const HALAMAN_SERVER_PESERTA = {
+    'kerjakan': [['kelas', 'peserta'], ['pertemuan', 'kerjaPeserta']],
+    'aktivitas': [['kelas', 'peserta'], ['pertemuan', 'aktivitasPeserta']],
+};
+
+async function jalankanPemuat(tahap) {
+    try {
+        for (const bagian of tahap) {
+            await Promise.all(bagian.map(nama => PEMUAT_SERVER[nama]()));
+        }
+        return { ok: true };
+    } catch (error) {
+        if (error instanceof GalatServer) {
+            return { ok: false, pesan: error.message };
+        }
+        throw error;
+    }
+}
+
+// Dipanggil sekali sebelum halaman disiapkan. Halaman di luar HALAMAN_SERVER tidak berubah (belum diintegrasikan).
+async function muatDataHalaman(page) {
+    const user = getCurrentUser();
+    const tahap = (user && user.role === 'peserta' && HALAMAN_SERVER_PESERTA[page]) || HALAMAN_SERVER[page];
+    if (!tahap || (!user && HALAMAN_SERVER_PESERTA[page])) {
+        return { ok: true };
+    }
+    dataServer.aktif = true;
+    return jalankanPemuat(tahap);
+}
+
+// Muat ulang sebagian data setelah perubahan, mis. muatUlangServer('kelas', 'peserta'). Hasil { ok, pesan }.
+async function muatUlangServer(...nama) {
+    const hasil = await jalankanPemuat([nama]);
+    return hasil.ok ? hasil : { ok: false, pesan: `Perubahan sudah tersimpan, tetapi tampilan belum dapat diperbarui: ${hasil.pesan} Muat ulang halaman.` };
+}
+
+// Kirim perubahan ke server. Tombol dinonaktifkan selama permintaan berjalan (tidak terkirim dua kali).
+// Hasil = hasil DelLearnApi { ok, status, data, pesan, errors }; null bila permintaan sebelumnya masih berjalan.
+async function kirimPerubahan(tombol, kerja) {
+    if (tombol && tombol.dataset.mengirim) {
+        return null;
+    }
+    if (tombol) {
+        tombol.dataset.mengirim = '1';
+        tombol.disabled = true;
+        tombol.setAttribute('aria-busy', 'true');
+    }
+    try {
+        return await kerja();
+    } finally {
+        if (tombol) {
+            delete tombol.dataset.mengirim;
+            tombol.disabled = false;
+            tombol.removeAttribute('aria-busy');
+        }
+    }
+}
+
+// Sumber tampilan file: file lokal (data URL) atau berkas server lewat URL berizin GET /berkas/{id}
+function srcBerkas(b) {
+    return b ? (b.data || DelLearnApi.urlBerkas(b.url)) : '';
+}
+
+// Unggah satu file ke POST /berkas (tujuan: modul_pdf, modul_gambar, aktivitas_gambar, tugas_soal).
+// Hasil DelLearnApi; data = { berkas: { id, nama, ukuran, tipe, url } }.
+function unggahBerkas(file, tujuan) {
+    const form = new FormData();
+    form.append('tujuan', tujuan);
+    form.append('file', file);
+    return DelLearnApi.unggah('/berkas', form);
+}
+
+// Galat validasi server → pesan di bawah kolom form (nama kolom server dipetakan ke nama kolom form bila berbeda).
+// Hasil true bila ada kolom yang ditandai; false bila galat tidak terkait kolom (tampilkan hasil.pesan).
+function tampilkanGalatServer(form, fields, hasil, petaKolom = {}) {
+    const errors = {};
+    Object.entries(hasil.errors || {}).forEach(([kolom, pesan]) => {
+        errors[petaKolom[kolom] || kolom] = pesan;
+    });
+    if (!fields.some(field => errors[field])) {
+        return false;
+    }
+    tampilkanErrorForm(form, fields, errors);
+    return true;
 }
 
 function nextIdKoleksi(list) {
@@ -3878,6 +4372,9 @@ function getSoalTO(to) {
     if (Array.isArray(to.soal)) {
         return to.soal;
     }
+    if (Array.isArray(to.soalBank)) {
+        return to.soalBank;   // mode server: susunan bawaan bank dihitung server (beserta ID soalnya)
+    }
     const kelas = getKelasTersimpan().find(k => k.id === to.kelasId);
     if (!kelas || !JENIS_TO[to.jenis]) {
         return [];
@@ -4003,6 +4500,9 @@ function simpanSoalItem(jenis, id, soalList) {
             return { ok: false, pesan: err };
         }
     }
+    if (modeServer()) {
+        return simpanSoalItemServer(data, list);
+    }
     const soal = normalisasiSoalList(list);
     let item;
     if (JENIS_EVALUASI[jenis]) {
@@ -4012,6 +4512,28 @@ function simpanSoalItem(jenis, id, soalList) {
     } else {
         item = updateTO(data.item.id, { soal });
     }
+    return { ok: true, item, soal };
+}
+
+// Soal + ID server-nya (bila ada). ID WAJIB ikut dikirim: server memakai ulang soal yang tidak berubah,
+// mengubah di tempat soal yang belum pernah dijawab, dan membuat versi baru (induk_id) untuk soal yang sudah
+// dijawab/dipakai item lain. Tanpa ID setiap soal dianggap soal baru.
+function soalDenganId(s) {
+    return { ...normalisasiSoal(s), ...(Number.isInteger(s.id) ? { id: s.id } : {}) };
+}
+
+// Mode server: PUT /evaluasi/{id}/soal → { ok, item, soal } (Promise). Validasi akhir & versi soal di server.
+async function simpanSoalItemServer(data, list) {
+    const hasil = await DelLearnApi.put(`/evaluasi/${data.item.id}/soal`, { soal: list.map(soalDenganId) });
+    if (!hasil.ok) {
+        const e = hasil.errors || {};
+        return { ok: false, pesan: e.soal || e.jenis || hasil.pesan };
+    }
+    const soal = hasil.data.soal;
+    const koleksi = data.jenis === 'kuis' ? 'kuis' : data.jenis === 'to' ? 'to' : 'evaluasi';
+    const item = { ...data.item, soal, soalTersedia: soal.length };
+    delete item.soalBank;   // TO: setelah disimpan soal sudah tersusun
+    dataServer.koleksi[koleksi] = dataServer.koleksi[koleksi].map(x => (x.id === item.id ? item : x));
     return { ok: true, item, soal };
 }
 
@@ -4051,7 +4573,8 @@ function ubahSoalItem(jenis, id, index, soal) {
         return { ok: false, errors, pesan: 'Perubahan soal belum tersimpan. Periksa kolom yang ditandai merah.' };
     }
     const list = [...data.soal];
-    list[index] = normalisasiSoal(soal);
+    // ID soal lama dipertahankan → server dapat mengubah di tempat / membuat versi (bukan soal baru)
+    list[index] = { ...normalisasiSoal(soal), ...(Number.isInteger(data.soal[index].id) ? { id: data.soal[index].id } : {}) };
     return simpanSoalItem(jenis, id, list);
 }
 
@@ -4077,6 +4600,11 @@ function geserSoalItem(jenis, id, index, arah) {
 
 // Jumlah peserta yang sudah/sedang mengerjakan item (info di editor: hasil mereka memakai salinan soal lama)
 function hitungPengerjaanItem(jenis, itemId) {
+    if (modeServer()) {
+        const koleksi = jenis === 'kuis' ? 'kuis' : jenis === 'to' ? 'to' : 'evaluasi';
+        const item = (dataServer.koleksi[koleksi] || []).find(x => x.id === Number(itemId));
+        return (item && item.pengerjaan) || { selesai: 0, sedang: 0 };
+    }
     const milik = getAllHasil().filter(h => h.jenis === jenis && h.itemId === Number(itemId));
     return {
         selesai: milik.filter(h => h.status === 'Selesai').length,
@@ -4175,6 +4703,10 @@ function mulaiPengerjaan(pesertaId, jenis, itemId) {
 function sisaWaktu(hasil, sekarang = Date.now()) {
     if (!hasil.durasi) {
         return null;
+    }
+    if (hasil.batasMs) {
+        // Mode server: batas waktu dari sisa detik menurut jam server (jam browser hanya menghitung mundur)
+        return Math.max(0, Math.round((hasil.batasMs - sekarang) / 1000));
     }
     return Math.max(0, Math.round((hasil.mulaiMs + hasil.durasi * 60000 - sekarang) / 1000));
 }
@@ -4344,6 +4876,10 @@ function statusPengumpulan(tugas, hasil) {
 // Pengumpulan sebuah tugas: semua peserta kelas (yang belum mengumpulkan juga tampil) + pengumpulan
 // dari peserta yang sudah pindah kelas. Hasil null bila tugas tidak ada / bukan kelas yang boleh dilihat.
 function getPengumpulanTugas(tugasId) {
+    if (modeServer()) {
+        const d = dataServer.pengumpulan;
+        return d && d.tugas.id === Number(tugasId) ? copyData(d) : null;
+    }
     const tugas = getTugasById(tugasId);
     const user = getCurrentUser();
     if (!tugas || (user && user.role === 'peserta')) {
@@ -4451,6 +4987,23 @@ function getPemantauan(jenis, id) {
     const user = getCurrentUser();
     if (!JENIS_PEMANTAUAN[jenis] || (user && user.role === 'peserta')) {
         return null;
+    }
+    if (modeServer()) {
+        // Server sudah membatasi kelas (Pengajar: hanya kelas yang diampu) dan menghitung status/ringkasan
+        const d = dataServer.pemantauan;
+        if (!d || d.jenis !== jenis || d.item.id !== Number(id)) {
+            return null;
+        }
+        const kelasMap = Object.fromEntries(getKelasTersimpan().map(k => [k.id, k]));
+        return {
+            jenis,
+            item: d.item,
+            kelas: getKelasById(d.item.kelasId),
+            pertemuan: d.item.pertemuanId ? getPertemuanById(d.item.pertemuanId) : null,
+            statusList: d.statusList,
+            baris: d.baris.map(b => ({ ...b, kelas: kelasMap[b.kelasId] || null })),
+            ringkasan: d.ringkasan,
+        };
     }
     const item = itemPemantauan(jenis, id);
     if (!item) {
@@ -4722,6 +5275,11 @@ function deletePeserta(id) {
     return true;
 }
 
+// Nama orang (peserta, pengajar): diawali huruf, lalu hanya huruf, spasi, titik, apostrof, dan tanda hubung.
+// Sama dengan Masukan::POLA_NAMA_ORANG di backend (backend tetap penentu akhir).
+const POLA_NAMA_ORANG = /^\p{L}[\p{L}\p{M} .'’-]*$/u;
+const PESAN_NAMA_ORANG = "Nama hanya boleh berisi huruf, spasi, titik (.), apostrof ('), dan tanda hubung (-).";
+
 // Validasi data peserta. Mengembalikan { namaField: pesanError }
 function validatePeserta(data, currentId = null) {
     const errors = {};
@@ -4734,6 +5292,10 @@ function validatePeserta(data, currentId = null) {
         errors.nama = 'Nama peserta wajib diisi.';
     } else if (nama.length < 3) {
         errors.nama = 'Nama peserta minimal 3 karakter.';
+    } else if (nama.length > 100) {
+        errors.nama = 'Nama peserta maksimal 100 karakter.';
+    } else if (!POLA_NAMA_ORANG.test(nama)) {
+        errors.nama = PESAN_NAMA_ORANG;
     }
 
     if (!email) {
@@ -4873,6 +5435,10 @@ function validatePengajar(data, currentId = null) {
         errors.nama = 'Nama pengajar wajib diisi.';
     } else if (nama.length < 3) {
         errors.nama = 'Nama pengajar minimal 3 karakter.';
+    } else if (nama.length > 100) {
+        errors.nama = 'Nama pengajar maksimal 100 karakter.';
+    } else if (!POLA_NAMA_ORANG.test(nama)) {
+        errors.nama = PESAN_NAMA_ORANG;
     } else if (lain.some(p => p.nama.toLowerCase() === nama.toLowerCase())) {
         errors.nama = 'Nama pengajar sudah terdaftar.';
     }
@@ -4989,6 +5555,10 @@ const DURASI_PERTEMUAN_HARI = 7;
 
 // Tanggal hari ini (zona waktu perangkat) "YYYY-MM-DD"
 function hariIni() {
+    // Mode server: tanggal menurut server (sama dengan dasar statusEfektif pertemuan di backend)
+    if (modeServer() && dataServer.hariIni) {
+        return dataServer.hariIni;
+    }
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
@@ -5223,6 +5793,11 @@ function deleteModul(id) {
     return true;
 }
 
+// Mode server: file disimpan di server (bukan browser), jadi pesan batas mengikuti server
+function pesanBatasGambarModul() {
+    return modeServer() ? `Ukuran gambar maksimal ${BATAS_GAMBAR_KB} KB.` : `Ukuran gambar maksimal ${BATAS_GAMBAR_KB} KB agar dapat disimpan di browser.`;
+}
+
 function validateModul(data, currentId = null) {
     const errors = {};
     const judul = String(data.judul || '').trim();
@@ -5276,7 +5851,7 @@ function validateModul(data, currentId = null) {
             if (!EKSTENSI_GAMBAR.includes(ekstensiFile(g.nama))) {
                 errors.gambar = `Gambar harus berformat ${EKSTENSI_GAMBAR.join(', ').toUpperCase()}.`;
             } else if (Number(g.ukuran) > BATAS_GAMBAR_KB * 1024) {
-                errors.gambar = `Ukuran gambar maksimal ${BATAS_GAMBAR_KB} KB agar dapat disimpan di browser.`;
+                errors.gambar = pesanBatasGambarModul();
             } else if (String(g.keterangan || '').trim().length > 150) {
                 errors.gambar = 'Keterangan gambar maksimal 150 karakter.';
             }
@@ -5376,14 +5951,14 @@ function validateFileTugas(file, jenis = 'jawaban', { butuhIsi = true } = {}) {
     if (ukuran > BATAS_FILE_TUGAS_MB * 1024 * 1024) {
         return `Ukuran file maksimal ${BATAS_FILE_TUGAS_MB} MB (file ini ${formatUkuran(ukuran)}).`;
     }
-    if (butuhIsi && !file.data && !file.fileId) {
+    if (butuhIsi && !file.data && !file.fileId && !file.url && !file.berkas) {
         return 'Isi file belum tersimpan. Pilih ulang file.';
     }
     return '';
 }
 
 function samaFile(a, b) {
-    return Boolean(a && b) && a.nama === b.nama && (a.fileId || a.data || '') === (b.fileId || b.data || '');
+    return Boolean(a && b) && a.nama === b.nama && (a.fileId || a.data || a.id || '') === (b.fileId || b.data || b.id || '');
 }
 
 function bukaDbFile() {
@@ -5435,6 +6010,17 @@ async function simpanFileBrowser(file) {
 async function ambilFileBrowser(file) {
     if (!file) {
         return null;
+    }
+    // Mode server: file yang baru dipilih (belum diunggah) atau berkas server (GET /berkas/{id}, berizin)
+    if (file.berkas) {
+        return file.berkas;
+    }
+    if (file.url) {
+        const res = await fetch(DelLearnApi.urlBerkas(file.url), { credentials: 'same-origin' });
+        if (!res.ok) {
+            throw new Error(`Berkas tidak dapat dibuka (${res.status}).`);
+        }
+        return res.blob();
     }
     if (file.data) {
         const res = await fetch(file.data);
@@ -5905,6 +6491,14 @@ function getAllNilai() {
 // akhir hanya dihitung bila keempat komponen sudah ada. Nama/NIS/kelas selalu dari data terbaru.
 // Filter: kelasId, mapel (dari kelas), cari (nama / NIS).
 function getBarisRekap({ kelasId = null, mapel = '', cari = '' } = {}) {
+    // Mode server: baris & nilai efektif dari GET /rekap-nilai (dihitung server); filter sama dengan di bawah
+    if (modeServer()) {
+        const kata = String(cari).trim().toLowerCase();
+        return copyData(dataServer.rekap)
+            .filter(b => kelasId === null || kelasId === '' || b.kelas.id === Number(kelasId))
+            .filter(b => !mapel || b.kelas.mapel === mapel)
+            .filter(b => !kata || b.peserta.nama.toLowerCase().includes(kata) || String(b.peserta.nis).includes(kata));
+    }
     const kelasMap = Object.fromEntries(getAllKelas().map(k => [k.id, k]));
     const hasilList = getAllHasil();
     const nilaiList = getAllNilai();
@@ -6422,16 +7016,63 @@ function eksporKelas() {
 let idAkanDihapus = null;
 let fokusSebelumModal = null;
 
+// Dampak hapus kelas menurut server: jumlah data kelas itu dari API. Kelas dihapus lunak di server, jadi nilai &
+// hasil pengerjaan tidak dihapus (tetap tersimpan sebagai riwayat). Hasil { ok, dampak } / { ok: false, pesan }.
+async function getDampakHapusKelasServer(kelas) {
+    const q = `?kelasId=${kelas.id}`;
+    try {
+        const [pertemuan, evaluasi, modul, tugas, rekap] = await Promise.all([
+            ambilServer(`/kelas/${kelas.id}/pertemuan`, 'pertemuan'),
+            ambilServer(`/evaluasi${q}`, 'evaluasi'),
+            ambilServer(`/modul${q}`, 'modul'),
+            ambilServer(`/tugas${q}`, 'tugas'),
+            ambilServer(`/rekap-nilai${q}`, 'baris'),
+        ]);
+        const jenis = j => evaluasi.filter(e => e.jenisEvaluasi === j).length;
+        return {
+            ok: true,
+            dampak: {
+                peserta: kelas.peserta,
+                pertemuan: pertemuan.length,
+                modul: modul.length,
+                tugas: tugas.length,
+                kuis: jenis('kuis'),
+                to: jenis('tryout'),
+                evaluasi: jenis('pretest') + jenis('aktivitas') + jenis('latihan'),
+                riwayatNilai: rekap.some(b => b.nilai !== null),
+            },
+        };
+    } catch (error) {
+        if (error instanceof GalatServer) {
+            return { ok: false, pesan: error.message };
+        }
+        throw error;
+    }
+}
+
 // Klik "Hapus" di tabel → tampilkan modal (belum menghapus apa pun)
-function hapusData(id) {
+async function hapusData(id, tombol = null) {
     const kelas = getKelasById(id);
     const modal = document.getElementById('modal-hapus');
     if (!kelas || !modal) {
         return;
     }
+    let dampak;
+    if (modeServer()) {
+        const r = await kirimPerubahan(tombol, () => getDampakHapusKelasServer(kelas));
+        if (!r) {
+            return;
+        }
+        if (!r.ok) {
+            tampilkanPesan('error', `Rincian kelas "${kelas.nama}" belum dapat dimuat: ${r.pesan}`);
+            return;
+        }
+        dampak = r.dampak;
+    } else {
+        dampak = getDampakHapusKelas(kelas.id);
+    }
     idAkanDihapus = kelas.id;
     setText('modal-hapus-nama', kelas.nama);
-    const dampak = getDampakHapusKelas(kelas.id);
     setText('modal-hapus-dampak', [
         dampak.peserta
             ? `${dampak.peserta} peserta di kelas ini tidak ikut terhapus, tetapi statusnya menjadi "Belum ada kelas".`
@@ -6444,6 +7085,7 @@ function hapusData(id) {
         dampak.nilai ? `${dampak.nilai} data nilai kelas ini ikut dihapus.` : '',
         dampak.evaluasi ? `${dampak.evaluasi} pretest/aktivitas/latihan kelas ini ikut dihapus.` : '',
         dampak.hasil ? `${dampak.hasil} hasil pengerjaan peserta di kelas ini ikut dihapus.` : '',
+        dampak.riwayatNilai ? 'Nilai dan hasil pengerjaan peserta di kelas ini tidak ditampilkan lagi, tetapi tetap tersimpan sebagai riwayat.' : '',
     ].filter(Boolean).join(' '));
     fokusSebelumModal = document.activeElement;
     modal.hidden = false;
@@ -6468,15 +7110,38 @@ function tutupModalHapus() {
 }
 
 // Klik "Hapus" di dalam modal → hapus berdasarkan ID, simpan, render ulang
-function konfirmasiHapus() {
+async function konfirmasiHapus() {
     if (idAkanDihapus === null) {
         return;
     }
     const kelas = getKelasById(idAkanDihapus);
-    deleteKelas(idAkanDihapus);
-    tutupModalHapus();
-    sembunyikanPesan();
-    renderTable();
+    if (modeServer()) {
+        // Hapus lunak di server; tabel dimuat ulang dari server (kelas lenyap, peserta menjadi "Belum ada kelas")
+        const hasil = await kirimPerubahan(document.getElementById('modal-hapus-confirm'), () => DelLearnApi.del(`/kelas/${kelas.id}`));
+        if (!hasil) {
+            return;
+        }
+        tutupModalHapus();
+        sembunyikanPesan();
+        const flash = document.getElementById('flash-message');
+        if (flash) {
+            flash.hidden = true;
+        }
+        const muat = await muatUlangServer('kelas');
+        renderTable();
+        if (!hasil.ok) {
+            tampilkanPesan('error', `Kelas "${kelas.nama}" belum terhapus: ${hasil.pesan}`);
+            return;
+        }
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+        }
+    } else {
+        deleteKelas(idAkanDihapus);
+        tutupModalHapus();
+        sembunyikanPesan();
+        renderTable();
+    }
 
     if (kelas) {
         setText('flash-text', `Kelas "${kelas.nama}" berhasil dihapus.`);
@@ -6542,7 +7207,7 @@ function initDataKelasPage() {
     tbody.addEventListener('click', event => {
         const button = event.target.closest('button[data-action="hapus"]');
         if (button) {
-            hapusData(Number(button.dataset.id));
+            hapusData(Number(button.dataset.id), button);
         }
     });
 }
@@ -6612,7 +7277,9 @@ function validateKelas(data, currentId = null) {
     // Jumlah peserta tidak diisi manual: dihitung dari Data Peserta. Kelas baru = 0 peserta.
     const kapasitasRaw = String(data.kapasitas ?? '').trim();
     const kapasitas = Number(kapasitasRaw);
-    const terdaftar = currentId !== null ? (hitungPesertaPerKelas()[Number(currentId)] || 0) : 0;
+    // Jumlah peserta kelas (getAllKelas: dihitung dari Data Peserta, atau dari server pada mode server)
+    const kelasLama = currentId !== null ? getKelasById(currentId) : null;
+    const terdaftar = kelasLama ? kelasLama.peserta : 0;
 
     if (kapasitasRaw === '') {
         errors.kapasitas = 'Kapasitas wajib diisi.';
@@ -6704,7 +7371,7 @@ function initFormKelasPage() {
         form.elements.peserta.value = 0;
     }
 
-    form.addEventListener('submit', event => {
+    form.addEventListener('submit', async event => {
         event.preventDefault();
         const data = readKelasForm(form);
         const errors = validateKelas(data, isEdit ? kelas.id : null);
@@ -6713,6 +7380,34 @@ function initFormKelasPage() {
         const fieldPertama = FORM_FIELDS.find(field => errors[field]);
         if (fieldPertama) {
             form.elements[fieldPertama].focus();
+            return;
+        }
+
+        if (modeServer()) {
+            // Server memvalidasi ulang & menyimpan; kode kelas dibentuk server (kode mapel + tingkat)
+            const body = {
+                nama: data.nama, mapel: data.mapel, tingkat: data.tingkat, keterangan: data.keterangan,
+                pengajarId: data.pengajar, kapasitas: data.kapasitas, status: data.status,
+            };
+            const tombol = form.querySelector('button[type="submit"]');
+            const alertBox = document.getElementById('form-alert');
+            if (alertBox) {
+                alertBox.hidden = true;
+            }
+            const hasil = await kirimPerubahan(tombol, () => (isEdit ? DelLearnApi.put(`/kelas/${kelas.id}`, body) : DelLearnApi.post('/kelas', body)));
+            if (!hasil) {
+                return;
+            }
+            if (!hasil.ok) {
+                if (!tampilkanGalatServer(form, FORM_FIELDS, hasil, { pengajarId: 'pengajar' })) {
+                    showFormAlert(`Data kelas belum tersimpan: ${hasil.pesan}`);
+                }
+                return;
+            }
+            setFlash(isEdit
+                ? `Perubahan kelas "${hasil.data.kelas.nama}" berhasil disimpan.`
+                : `Kelas "${hasil.data.kelas.nama}" berhasil ditambahkan.`);
+            window.location.href = 'data-kelas.html';
             return;
         }
 
@@ -6908,13 +7603,45 @@ function readPesertaForm(form) {
     return data;
 }
 
-function simpanFormPeserta(event) {
+async function simpanFormPeserta(event) {
     event.preventDefault();
     const form = event.target;
     const data = readPesertaForm(form);
     const errors = validatePeserta(data, pesertaView.editId);
     if (!tampilkanErrorForm(form, PESERTA_FIELDS, errors)) {
         tampilkanPesan('error', 'Data peserta belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        // Pindah kelas = ganti kelasId (server mencatat riwayat keanggotaan & memeriksa kapasitas). NIS dibentuk server.
+        const editId = pesertaView.editId;
+        const body = { ...data, kelasId: normalisasiKelasId(data.kelasId) };
+        const hasil = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+            () => (editId !== null ? DelLearnApi.put(`/peserta/${editId}`, body) : DelLearnApi.post('/peserta', body)));
+        if (!hasil) {
+            return;
+        }
+        if (!hasil.ok) {
+            tampilkanPesan('error', tampilkanGalatServer(form, PESERTA_FIELDS, hasil)
+                ? 'Data peserta belum tersimpan. Periksa kolom yang ditandai merah.'
+                : `Data peserta belum tersimpan: ${hasil.pesan}`);
+            return;
+        }
+        const p = hasil.data.peserta;
+        const muat = await muatUlangServer('peserta', 'kelas');
+        if (editId !== null) {
+            tampilkanPesan('success', `Perubahan data peserta "${p.nama}" berhasil disimpan.`);
+        } else {
+            resetFilterPeserta(false);
+            pesertaView.halaman = Math.ceil(getAllPeserta().length / BARIS_PER_HALAMAN);
+            tampilkanPesan('success', `Peserta "${p.nama}" (ID ${p.nis}) berhasil ditambahkan.`);
+        }
+        tutupFormPeserta();
+        refreshPesertaPage();
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+        }
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
 
@@ -6962,7 +7689,20 @@ function hapusPeserta(id) {
         jenis: 'peserta',
         nama: peserta.nama,
         dampak: `ID ${peserta.nis}. Jumlah peserta kelas akan berkurang otomatis.`,
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                // Hapus lunak di server: keanggotaan kelas berakhir; nilai & riwayat pengerjaan tetap tersimpan
+                const hasil = await DelLearnApi.del(`/peserta/${peserta.id}`);
+                const muat = await muatUlangServer('peserta', 'kelas');
+                if (hasil.ok && pesertaView.editId === peserta.id) {
+                    tutupFormPeserta();
+                }
+                refreshPesertaPage();
+                tampilkanPesan(hasil.ok ? 'success' : 'error', hasil.ok
+                    ? (muat.ok ? `Peserta "${peserta.nama}" berhasil dihapus.` : muat.pesan)
+                    : `Peserta "${peserta.nama}" belum terhapus: ${hasil.pesan}`);
+                return;
+            }
             deletePeserta(peserta.id);
             if (pesertaView.editId === peserta.id) {
                 tutupFormPeserta();
@@ -7271,13 +8011,44 @@ function readPengajarForm(form) {
     return data;
 }
 
-function simpanFormPengajar(event) {
+async function simpanFormPengajar(event) {
     event.preventDefault();
     const form = event.target;
     const data = readPengajarForm(form);
     const errors = validatePengajar(data, pengajarView.editId);
     if (!tampilkanErrorForm(form, PENGAJAR_FIELDS, errors)) {
         tampilkanPesan('error', 'Data pengajar belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        // Server memvalidasi ulang & menyimpan (kode PGJ-xxx dibentuk server), lalu daftar dimuat ulang dari server
+        const editId = pengajarView.editId;
+        const hasil = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+            () => (editId !== null ? DelLearnApi.put(`/pengajar/${editId}`, data) : DelLearnApi.post('/pengajar', data)));
+        if (!hasil) {
+            return;
+        }
+        if (!hasil.ok) {
+            tampilkanPesan('error', tampilkanGalatServer(form, PENGAJAR_FIELDS, hasil)
+                ? 'Data pengajar belum tersimpan. Periksa kolom yang ditandai merah.'
+                : `Data pengajar belum tersimpan: ${hasil.pesan}`);
+            return;
+        }
+        const p = hasil.data.pengajar;
+        const muat = await muatUlangServer('pengajar', 'kelas');
+        if (editId !== null) {
+            tampilkanPesan('success', `Perubahan data pengajar "${namaLengkapPengajar(p)}" berhasil disimpan.`);
+        } else {
+            resetFilterPengajar(false);
+            pengajarView.halaman = Math.ceil(getAllPengajar().length / BARIS_PER_HALAMAN);
+            tampilkanPesan('success', `Pengajar "${namaLengkapPengajar(p)}" (ID ${p.kode}) berhasil ditambahkan.`);
+        }
+        tutupFormPengajar();
+        renderPengajarTable();
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+        }
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
     if (pengajarView.editId !== null) {
@@ -7332,7 +8103,21 @@ function hapusPengajar(id) {
         jenis: 'pengajar',
         nama,
         dampak: `ID ${pengajar.kode}. Pengajar ini tidak sedang mengampu kelas.`,
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                // Hapus lunak di server (server menolak 409 bila ternyata masih mengampu kelas)
+                const hasil = await DelLearnApi.del(`/pengajar/${pengajar.id}`);
+                const muat = await muatUlangServer('pengajar', 'kelas');
+                if (hasil.ok && pengajarView.editId === pengajar.id) {
+                    tutupFormPengajar();
+                }
+                renderPengajarTable();
+                tampilkanPesan(hasil.ok ? 'success' : 'error', hasil.ok
+                    ? (muat.ok ? `Pengajar "${nama}" berhasil dihapus.` : muat.pesan)
+                    : `Pengajar "${nama}" belum terhapus: ${hasil.pesan}`);
+                document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
+                return;
+            }
             deletePengajar(pengajar.id);
             if (pengajarView.editId === pengajar.id) {
                 tutupFormPengajar();
@@ -7615,6 +8400,8 @@ function bukaFormPertemuan(id = null) {
 
     const data = pertemuan || { kelasId: pertemuanView.kelasId, status: 'Belum Dimulai', modeAkses: 'otomatis', komponen: [] };
     form.elements.kelasId.value = data.kelasId ?? '';
+    // Mode server: pertemuan tetap milik kelasnya (API tidak memindahkan pertemuan ke kelas lain) → kelas dikunci saat Edit
+    form.elements.kelasId.disabled = modeServer() && pertemuan !== null;
     form.elements.modeAkses.value = data.modeAkses || 'otomatis';
     form.elements.status.value = data.status;
     form.querySelectorAll('input[name="komponen-item"]').forEach(c => {
@@ -7638,13 +8425,43 @@ function tutupFormPertemuan() {
     pertemuanView.editId = null;
 }
 
-function simpanFormPertemuan(event) {
+async function simpanFormPertemuan(event) {
     event.preventDefault();
     const form = event.target;
     const data = readPertemuanForm(form);
     const errors = validatePertemuan(data, pertemuanView.editId);
     if (!tampilkanErrorForm(form, PERTEMUAN_FIELDS, errors)) {
         tampilkanPesan('error', 'Data pertemuan belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        const editId = pertemuanView.editId;
+        const body = { nomor: data.nomor, judul: data.judul, tanggal: data.tanggal, status: data.status, modeAkses: data.modeAkses, komponen: data.komponen };
+        const hasil = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+            () => (editId !== null ? DelLearnApi.put(`/pertemuan/${editId}`, body) : DelLearnApi.post(`/kelas/${Number(data.kelasId)}/pertemuan`, body)));
+        if (!hasil) {
+            return;
+        }
+        if (!hasil.ok) {
+            tampilkanPesan('error', tampilkanGalatServer(form, PERTEMUAN_FIELDS, hasil)
+                ? 'Data pertemuan belum tersimpan. Periksa kolom yang ditandai merah.'
+                : `Data pertemuan belum tersimpan: ${hasil.pesan}`);
+            return;
+        }
+        const p = hasil.data.pertemuan;
+        const kelas = getKelasById(p.kelasId);
+        const muat = await muatUlangServer('pertemuan');
+        tampilkanPesan('success', editId !== null
+            ? `Perubahan Pertemuan ${p.nomor} (${kelas.nama}) berhasil disimpan.`
+            : `Pertemuan ${p.nomor} "${p.judul}" berhasil ditambahkan ke ${kelas.nama}.`);
+        pertemuanView.kelasId = p.kelasId;
+        document.getElementById('pertemuan-filter-kelas').value = p.kelasId;
+        tutupFormPertemuan();
+        renderPertemuanList();
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+        }
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
     const hasil = pertemuanView.editId !== null ? updatePertemuan(pertemuanView.editId, data) : addPertemuan(data);
@@ -7694,8 +8511,28 @@ function lihatPertemuan(id) {
 }
 
 // Buka Kembali (override manual "Berjalan") / Kembali ke Otomatis. Tanggal & data lain tidak berubah.
-function ubahAksesPertemuan(id, aksi) {
-    const r = aksi === 'buka' ? aturAksesPertemuan(id, 'manual', 'Berjalan') : aturAksesPertemuan(id, 'otomatis');
+async function ubahAksesPertemuan(id, aksi, tombol = null) {
+    let r;
+    if (modeServer()) {
+        // PUT /pertemuan/{id}/akses — tanggal tidak diubah; status efektif dihitung ulang dari data server
+        const body = aksi === 'buka' ? { modeAkses: 'manual', status: 'Berjalan' } : { modeAkses: 'otomatis' };
+        const hasil = await kirimPerubahan(tombol, () => DelLearnApi.put(`/pertemuan/${id}/akses`, body));
+        if (!hasil) {
+            return;
+        }
+        if (!hasil.ok) {
+            tampilkanPesan('error', hasil.pesan);
+            return;
+        }
+        const muat = await muatUlangServer('pertemuan');
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+            return;
+        }
+        r = { ok: true, pertemuan: getPertemuanById(id) };
+    } else {
+        r = aksi === 'buka' ? aturAksesPertemuan(id, 'manual', 'Berjalan') : aturAksesPertemuan(id, 'otomatis');
+    }
     if (!r.ok) {
         tampilkanPesan('error', r.pesan);
         return;
@@ -7727,7 +8564,20 @@ function hapusPertemuan(id) {
             terkait.tugas ? `${terkait.tugas} tugas tidak ikut terhapus, tetapi dilepas dari pertemuan ini.` : '',
             terkait.kuis ? `${terkait.kuis} kuis tidak ikut terhapus, tetapi dilepas dari pertemuan ini.` : '',
         ].filter(Boolean).join(' '),
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                // Hapus lunak di server; modul/evaluasi/tugas dilepas dari pertemuan (tidak dihapus)
+                const hasil = await DelLearnApi.del(`/pertemuan/${p.id}`);
+                const muat = await muatUlangServer('pertemuan', 'evaluasi', 'modul', 'tugas');
+                if (hasil.ok && pertemuanView.editId === p.id) {
+                    tutupFormPertemuan();
+                }
+                renderPertemuanList();
+                tampilkanPesan(hasil.ok ? 'success' : 'error', hasil.ok
+                    ? (muat.ok ? `Pertemuan ${p.nomor} "${p.judul}" berhasil dihapus.` : muat.pesan)
+                    : `Pertemuan ${p.nomor} "${p.judul}" belum terhapus: ${hasil.pesan}`);
+                return;
+            }
             deletePertemuan(p.id);
             if (pertemuanView.editId === p.id) {
                 tutupFormPertemuan();
@@ -7790,7 +8640,7 @@ function initPertemuanPage() {
         } else if (button.dataset.action === 'hapus') {
             hapusPertemuan(id);
         } else if (button.dataset.action === 'buka' || button.dataset.action === 'otomatis') {
-            ubahAksesPertemuan(id, button.dataset.action);
+            ubahAksesPertemuan(id, button.dataset.action, button);
         }
     });
 
@@ -7842,7 +8692,7 @@ function renderInfoGambarModul() {
     const pratinjau = document.getElementById('modul-gambar-pratinjau');
     pratinjau.hidden = !g;
     if (g) {
-        document.getElementById('modul-gambar-img').src = g.data;
+        document.getElementById('modul-gambar-img').src = srcBerkas(g);
     }
 }
 
@@ -7972,7 +8822,8 @@ function fileModulForm() {
 function renderInfoFileModul() {
     const file = fileModulForm();
     // Dapat dibuka peserta bila isinya tersimpan atau berupa PDF contoh di assets/pdf (lihat urlPdfModul)
-    const bisaDibuka = file && (file.data || PDF_CONTOH.includes(file.nama));
+    // Mode server: file tersimpan di server (url) atau akan diunggah saat Simpan (berkas)
+    const bisaDibuka = file && (file.data || file.url || file.berkas || PDF_CONTOH.includes(file.nama));
     setText('modul-file-info', file
         ? `${bisaDibuka ? 'File tersimpan' : 'File tercatat (hanya nama, belum dapat dibuka peserta)'}: ${file.nama} (${formatUkuran(file.ukuran)})`
         : 'Belum ada file dipilih.');
@@ -8043,13 +8894,75 @@ function tutupFormModul() {
     modulView.gambarBaru = undefined;
 }
 
-function simpanFormModul(event) {
+// Mode server: file baru diunggah dulu (POST /berkas), lalu modul disimpan dengan fileId/gambarId.
+// ID berkas yang sudah terunggah diingat agar Simpan ulang (mis. setelah galat validasi) tidak mengunggah dua kali.
+async function simpanModulServer(form, data) {
+    const pdf = data.format === 'Upload PDF';
+    const unggahBila = async (obj, tujuan, kolom) => {
+        if (!obj || !obj.berkas || obj.idServer) {
+            return true;
+        }
+        const up = await unggahBerkas(obj.berkas, tujuan);
+        if (!up.ok) {
+            showFieldError(form, kolom, (up.errors && up.errors.file) || up.pesan);
+            tampilkanPesan('error', 'Modul belum tersimpan. Periksa kolom yang ditandai merah.');
+            return false;
+        }
+        obj.idServer = up.data.berkas.id;
+        return true;
+    };
+    const file = pdf ? fileModulForm() : null;
+    const gambar = pdf ? null : gambarModulForm();
+    if (!await unggahBila(file, 'modul_pdf', 'file') || !await unggahBila(gambar, 'modul_gambar', 'gambar')) {
+        return null;
+    }
+    const idBerkas = b => (b ? b.idServer || b.id || null : null);
+    const body = {
+        kelasId: data.kelasId, pertemuanId: data.pertemuanId, judul: data.judul, deskripsi: data.deskripsi, format: data.format,
+        isi: data.isi, contoh: data.contoh, rangkuman: data.rangkuman, status: data.status,
+        fileId: idBerkas(file), gambarId: idBerkas(gambar), gambarKeterangan: document.getElementById('modul-gambar-keterangan').value,
+    };
+    const hasil = modulView.editId !== null ? await DelLearnApi.put(`/modul/${modulView.editId}`, body) : await DelLearnApi.post('/modul', body);
+    if (!hasil.ok) {
+        if (!tampilkanGalatServer(form, MODUL_FIELDS, hasil, { fileId: 'file', gambarId: 'gambar', gambarKeterangan: 'gambar' })) {
+            tampilkanPesan('error', hasil.pesan);
+        } else {
+            tampilkanPesan('error', 'Modul belum tersimpan. Periksa kolom yang ditandai merah.');
+        }
+        return null;
+    }
+    return hasil.data.modul;
+}
+
+async function simpanFormModul(event) {
     event.preventDefault();
     const form = event.target;
     const data = readModulForm(form);
     const errors = validateModulForm(form);
     if (!tampilkanErrorForm(form, MODUL_FIELDS, errors)) {
         tampilkanPesan('error', 'Modul belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        const edit = modulView.editId !== null;
+        const tombol = form.querySelector('button[type="submit"]');
+        const modul = await kirimPerubahan(tombol, () => simpanModulServer(form, data));
+        if (!modul) {
+            return;
+        }
+        const muat = await muatUlangServer('modul');
+        if (!edit) {
+            resetFilterModul(false);
+            modulView.halaman = Math.ceil(getAllModul().length / BARIS_PER_HALAMAN);
+        }
+        tutupFormModul();
+        renderModulTable();
+        tampilkanPesan(muat.ok ? 'success' : 'error', !muat.ok ? muat.pesan
+            : edit ? `Perubahan modul "${modul.judul}" berhasil disimpan.`
+                : modul.format === 'Upload PDF'
+                    ? `Modul "${modul.judul}" berhasil ditambahkan. File ${modul.file.nama} tersimpan di server dan dapat dibuka peserta.`
+                    : `Modul "${modul.judul}" berhasil ditambahkan${modul.gambar ? ' beserta gambar pendukung' : ''}.`);
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
     if (modulView.editId !== null) {
@@ -8093,7 +9006,7 @@ function lihatModul(id) {
         ? ['File PDF', m.file
             ? `${urlPdf ? `<a class="text-primary" href="${escapeHtml(urlPdf)}" target="_blank" rel="noopener">${escapeHtml(m.file.nama)}</a>` : escapeHtml(m.file.nama)} <span class="cell-muted">(${formatUkuran(m.file.ukuran)})</span><br><span class="cell-muted">${urlPdf ? 'Dapat dibuka peserta.' : 'Hanya nama file yang tercatat; unggah ulang PDF agar dapat dibuka peserta.'}</span>`
             : '–']
-        : ['Isi Materi', `${m.gambar && m.gambar.data ? `<figure class="materi-gambar materi-gambar-kecil"><img src="${escapeHtml(m.gambar.data)}" alt="${escapeHtml(m.gambar.keterangan || `Gambar materi ${m.judul}`)}">${m.gambar.keterangan ? `<figcaption>${escapeHtml(m.gambar.keterangan)}</figcaption>` : ''}</figure>` : ''}<div class="materi-preview">${escapeHtml(m.isi)}</div>`];
+        : ['Isi Materi', `${m.gambar && srcBerkas(m.gambar) ? `<figure class="materi-gambar materi-gambar-kecil"><img src="${escapeHtml(srcBerkas(m.gambar))}" alt="${escapeHtml(m.gambar.keterangan || `Gambar materi ${m.judul}`)}">${m.gambar.keterangan ? `<figcaption>${escapeHtml(m.gambar.keterangan)}</figcaption>` : ''}</figure>` : ''}<div class="materi-preview">${escapeHtml(m.isi)}</div>`];
     tampilkanDetail('Detail Modul', [
         ['Judul Modul', escapeHtml(m.judul)],
         ['Kelas', kelas ? escapeHtml(kelas.nama) : '–'],
@@ -8118,7 +9031,17 @@ function hapusModul(id) {
         jenis: 'modul',
         nama: m.judul,
         dampak: kelas ? `Kelas ${kelas.nama}.` : '',
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                const hasil = await DelLearnApi.del(`/modul/${m.id}`);
+                const muat = await muatUlangServer('modul');
+                if (modulView.editId === m.id) {
+                    tutupFormModul();
+                }
+                renderModulTable();
+                tampilkanPesan(hasil.ok && muat.ok ? 'success' : 'error', !hasil.ok ? hasil.pesan : !muat.ok ? muat.pesan : `Modul "${m.judul}" berhasil dihapus.`);
+                return;
+            }
             deleteModul(m.id);
             if (modulView.editId === m.id) {
                 tutupFormModul();
@@ -8144,6 +9067,10 @@ function initModulPage() {
     const form = document.getElementById('form-modul');
     form.elements.status.innerHTML = STATUS_MODUL.map(s => `<option>${s}</option>`).join('');
     renderOpsiKelasModul();
+    if (modeServer()) {
+        // Petunjuk statis halaman menjelaskan penyimpanan di browser; mode server menyimpan PDF di server
+        setText('modul-file-hint', 'PDF maks. 10 MB diunggah ke server saat modul disimpan, lalu dapat dibuka peserta kelas ini.');
+    }
 
     const params = new URLSearchParams(window.location.search);
     const target = params.get('id') ? getModulById(params.get('id')) : null;
@@ -8187,8 +9114,10 @@ function initModulPage() {
         if (!file) {
             return;
         }
+        // Mode server: PDF disimpan di server (batas server 10 MB), bukan di browser
         const tolak = !/\.pdf$/i.test(file.name) ? 'File harus berformat PDF (.pdf).'
-            : file.size > BATAS_SIMPAN_PDF_KB * 1024 ? `Ukuran PDF maksimal ${BATAS_SIMPAN_PDF_KB / 1024} MB agar dapat disimpan dan dibuka peserta.` : '';
+            : modeServer() ? (file.size > BATAS_PDF_MB * 1024 * 1024 ? `Ukuran file maksimal ${BATAS_PDF_MB} MB.` : '')
+                : file.size > BATAS_SIMPAN_PDF_KB * 1024 ? `Ukuran PDF maksimal ${BATAS_SIMPAN_PDF_KB / 1024} MB agar dapat disimpan dan dibuka peserta.` : '';
         modulView.fileDitolak = tolak;
         if (tolak) {
             showFieldError(form, 'file', tolak);
@@ -8206,7 +9135,8 @@ function initModulPage() {
                 renderInfoFileModul();
                 return;
             }
-            modulView.fileBaru = { nama: hasil.nama, ukuran: hasil.ukuran, data };
+            // Mode server: isi file diunggah saat Simpan (berkas = File); tidak disimpan sebagai data URL
+            modulView.fileBaru = modeServer() ? { nama: hasil.nama, ukuran: hasil.ukuran, berkas: file } : { nama: hasil.nama, ukuran: hasil.ukuran, data };
             showFieldError(form, 'file', '');
         } catch (error) {
             modulView.fileDitolak = 'File tidak dapat dibaca. Coba pilih ulang file.';
@@ -8221,7 +9151,7 @@ function initModulPage() {
             return;
         }
         const tolak = !EKSTENSI_GAMBAR.includes(ekstensiFile(file.name)) ? `Gambar harus berformat ${EKSTENSI_GAMBAR.join(', ').toUpperCase()}.`
-            : file.size > BATAS_GAMBAR_KB * 1024 ? `Ukuran gambar maksimal ${BATAS_GAMBAR_KB} KB agar dapat disimpan di browser.` : '';
+            : file.size > BATAS_GAMBAR_KB * 1024 ? pesanBatasGambarModul() : '';
         modulView.gambarDitolak = tolak;
         if (tolak) {
             showFieldError(form, 'gambar', tolak);
@@ -8231,7 +9161,8 @@ function initModulPage() {
         }
         try {
             const hasil = await bacaFileDataUrl(file);
-            modulView.gambarBaru = { nama: hasil.nama, ukuran: hasil.ukuran, data: hasil.data };
+            // data = pratinjau; mode server: berkas diunggah saat Simpan
+            modulView.gambarBaru = { nama: hasil.nama, ukuran: hasil.ukuran, data: hasil.data, ...(modeServer() ? { berkas: file } : {}) };
             showFieldError(form, 'gambar', '');
         } catch (error) {
             modulView.gambarDitolak = 'Gambar tidak dapat dibaca. Coba pilih ulang file.';
@@ -8309,7 +9240,7 @@ function renderInfoFileSoal() {
     document.getElementById('btn-hapus-filesoal').hidden = !file && !tugasView.fileSoalDitolak;
     const wadah = document.getElementById('tugas-filesoal-preview');
     wadah.hidden = !file;
-    const kunci = file ? `${file.nama}|${file.fileId || (file.data || '').length}` : '';
+    const kunci = file ? `${file.nama}|${file.fileId || file.id || (file.data || '').length}|${file.ukuran}` : '';
     if (file && wadah.dataset.kunci !== kunci) {
         wadah.dataset.kunci = kunci;
         tampilkanFileTugas(wadah, file, { judul: 'Dokumentasi soal' });
@@ -8407,9 +9338,14 @@ function renderTugasTable() {
     const mulai = (tugasView.halaman - 1) * BARIS_PER_HALAMAN;
     const tampil = hasil.slice(mulai, mulai + BARIS_PER_HALAMAN);
 
-    // Jumlah pengumpulan per tugas (semua & yang belum dinilai)
+    // Jumlah pengumpulan per tugas (semua & yang belum dinilai); mode server: dihitung server (GET /tugas)
     const kumpul = {};
-    getAllHasil().filter(h => h.jenis === 'tugas').forEach(h => {
+    if (modeServer()) {
+        semua.forEach(t => {
+            kumpul[t.id] = { total: t.pengumpulan.total, perlu: t.pengumpulan.perluDinilai };
+        });
+    }
+    (modeServer() ? [] : getAllHasil()).filter(h => h.jenis === 'tugas').forEach(h => {
         kumpul[h.itemId] = kumpul[h.itemId] || { total: 0, perlu: 0 };
         kumpul[h.itemId].total++;
         if (h.status !== 'Dinilai') {
@@ -8520,7 +9456,39 @@ function isiDeadlineOtomatis(form) {
     }
 }
 
-function simpanFormTugas(event) {
+// Mode server: dokumentasi soal baru diunggah dulu (POST /berkas, tujuan tugas_soal), lalu tugas disimpan.
+// fileSoalId: tidak dikirim = tetap; null = dilepas; angka = berkas baru. Hasil objek tugas server atau null.
+async function simpanTugasServer(form, data) {
+    const file = tugasView.fileSoal;
+    if (file && file.berkas && !file.idServer) {
+        const up = await unggahBerkas(file.berkas, 'tugas_soal');
+        if (!up.ok) {
+            tampilkanErrorKhususTugas(form, { fileSoal: (up.errors && up.errors.file) || up.pesan });
+            tampilkanPesan('error', 'Tugas belum tersimpan. Periksa kolom yang ditandai merah.');
+            return null;
+        }
+        file.idServer = up.data.berkas.id;
+    }
+    const body = { kelasId: data.kelasId, pertemuanId: data.pertemuanId, judul: data.judul, deskripsi: data.deskripsi, soal: data.soal,
+        metode: data.metode, deadline: data.deadline, status: data.status };
+    if (file !== undefined) {
+        body.fileSoalId = file ? file.idServer || file.id || null : null;
+    }
+    const hasil = tugasView.editId !== null ? await DelLearnApi.put(`/tugas/${tugasView.editId}`, body) : await DelLearnApi.post('/tugas', body);
+    if (!hasil.ok) {
+        const errors = hasil.errors || {};
+        const khusus = !tampilkanErrorKhususTugas(form, errors);
+        if (tampilkanGalatServer(form, TUGAS_FIELDS, hasil) || khusus) {
+            tampilkanPesan('error', 'Tugas belum tersimpan. Periksa kolom yang ditandai merah.');
+        } else {
+            tampilkanPesan('error', hasil.pesan);
+        }
+        return null;
+    }
+    return hasil.data.tugas;
+}
+
+async function simpanFormTugas(event) {
     event.preventDefault();
     const form = event.target;
     if (tugasView.fileSoalProses) {
@@ -8535,6 +9503,27 @@ function simpanFormTugas(event) {
             (errors.metode ? form.querySelector('input[name="metode"]') : form.elements.fileSoal).focus();
         }
         tampilkanPesan('error', 'Tugas belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        const edit = tugasView.editId !== null;
+        const tugas = await kirimPerubahan(form.querySelector('button[type="submit"]'), () => simpanTugasServer(form, data));
+        if (!tugas) {
+            return;
+        }
+        const muat = await muatUlangServer('tugas');
+        if (!edit) {
+            resetFilterTugas(false);
+            tugasView.halaman = Math.ceil(getAllTugas().length / BARIS_PER_HALAMAN);
+        }
+        tugasView.fileSoal = undefined;
+        tugasView.editId = null;
+        tutupFormTugas();
+        renderTugasTable();
+        tampilkanPesan(muat.ok ? 'success' : 'error', !muat.ok ? muat.pesan : edit
+            ? `Perubahan tugas "${tugas.judul}" berhasil disimpan.`
+            : `Tugas "${tugas.judul}" berhasil ditambahkan (deadline ${formatDeadline(tugas.deadline)}, jawaban: ${METODE_TUGAS[tugas.metode]}).`);
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
     if (tugasView.editId !== null) {
@@ -8586,7 +9575,7 @@ function lihatTugas(id) {
         ['Metode Pengumpulan', escapeHtml(METODE_TUGAS[t.metode] || METODE_TUGAS.keduanya)],
         ['Deadline', formatDeadline(t.deadline)],
         ['Status', badgeTugas(t.status)],
-        ['Pengumpulan', `<a class="text-primary" href="pengumpulan-tugas.html?id=${t.id}">${getAllHasil().filter(h => h.jenis === 'tugas' && h.itemId === t.id).length} jawaban peserta — lihat &amp; beri nilai</a>`],
+        ['Pengumpulan', `<a class="text-primary" href="pengumpulan-tugas.html?id=${t.id}">${modeServer() ? t.pengumpulan.total : getAllHasil().filter(h => h.jenis === 'tugas' && h.itemId === t.id).length} jawaban peserta — lihat &amp; beri nilai</a>`],
     ], () => bukaFormTugas(t.id));
 }
 
@@ -8601,7 +9590,17 @@ function hapusTugas(id) {
         jenis: 'tugas',
         nama: t.judul,
         dampak: kelas ? `Kelas ${kelas.nama}.` : '',
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                const hasil = await DelLearnApi.del(`/tugas/${t.id}`);
+                const muat = await muatUlangServer('tugas');
+                if (tugasView.editId === t.id) {
+                    tutupFormTugas();
+                }
+                renderTugasTable();
+                tampilkanPesan(hasil.ok && muat.ok ? 'success' : 'error', !hasil.ok ? hasil.pesan : !muat.ok ? muat.pesan : `Tugas "${t.judul}" berhasil dihapus.`);
+                return;
+            }
             deleteTugas(t.id);
             if (tugasView.editId === t.id) {
                 tutupFormTugas();
@@ -8677,7 +9676,10 @@ function initTugasPage() {
         }
         const err = validateFileTugas({ nama: file.name, ukuran: file.size }, 'soal', { butuhIsi: false });
         tugasView.fileSoalDitolak = err;
-        if (!err) {
+        if (!err && modeServer()) {
+            // Mode server: file diunggah ke server saat Simpan (pratinjau memakai file pilihan ini)
+            tugasView.fileSoal = { nama: file.name, ukuran: file.size, tipe: file.type || MIME_FILE[ekstensiFile(file.name)] || '', berkas: file };
+        } else if (!err) {
             tugasView.fileSoalProses = true;
             renderInfoFileSoal();
             try {
@@ -8884,13 +9886,17 @@ function tutupFormKuis() {
     kuisView.editId = null;
 }
 
-function simpanFormKuis(event) {
+async function simpanFormKuis(event) {
     event.preventDefault();
     const form = event.target;
     const data = readKuisForm(form);
     const errors = validateKuis(data, kuisView.editId);
     if (!tampilkanErrorForm(form, KUIS_FIELDS, errors)) {
         tampilkanPesan('error', 'Kuis belum tersimpan. Periksa kolom yang ditandai merah.');
+        return;
+    }
+    if (modeServer()) {
+        await simpanKuisServer(form, data);
         return;
     }
     if (kuisView.editId !== null) {
@@ -8904,6 +9910,42 @@ function simpanFormKuis(event) {
     }
     tutupFormKuis();
     renderKuisTable();
+    document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
+}
+
+// Mode server: POST/PUT /evaluasi (jenis kuis). Soal tidak dikirim (dikelola lewat Kelola Soal → tetap).
+async function simpanKuisServer(form, data) {
+    const editId = kuisView.editId;
+    const body = {
+        jenis: 'kuis',
+        kelasId: Number(data.kelasId) || null,
+        pertemuanId: Number(data.pertemuanId) || null,
+        judul: data.judul,
+        deskripsi: data.deskripsi,
+        jumlahSoal: data.jumlahSoal,
+        durasi: data.durasi,
+        status: data.status,
+        ...(editId === null ? { soal: [] } : {}),
+    };
+    const hasil = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+        () => (editId === null ? DelLearnApi.post('/evaluasi', body) : DelLearnApi.put(`/evaluasi/${editId}`, body)));
+    if (!hasil) {
+        return;
+    }
+    if (!hasil.ok) {
+        tampilkanGalatServer(form, KUIS_FIELDS, hasil);
+        tampilkanPesan('error', Object.keys(hasil.errors || {}).length ? 'Kuis belum tersimpan. Periksa kolom yang ditandai merah.' : hasil.pesan);
+        return;
+    }
+    const kuis = hasil.data.evaluasi;
+    if (editId === null) {
+        pindahHalaman(`kelola-soal.html?jenis=kuis&id=${kuis.id}&baru=1`);
+        return;
+    }
+    const muat = await muatUlangServer('kuisLengkap');
+    tutupFormKuis();
+    renderKuisTable();
+    tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok ? `Perubahan kuis "${kuis.judul}" berhasil disimpan.` : muat.pesan);
     document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
 }
 
@@ -8945,7 +9987,21 @@ function hapusKuis(id) {
         jenis: 'kuis',
         nama: k.judul,
         dampak: kelas ? `Kelas ${kelas.nama}.` : '',
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                const hasil = await DelLearnApi.del(`/evaluasi/${k.id}`);
+                if (!hasil.ok) {
+                    tampilkanPesan('error', hasil.pesan);
+                    return;
+                }
+                const muat = await muatUlangServer('kuisLengkap');
+                if (kuisView.editId === k.id) {
+                    tutupFormKuis();
+                }
+                renderKuisTable();
+                tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok ? `Kuis "${k.judul}" berhasil dihapus.` : muat.pesan);
+                return;
+            }
             deleteKuis(k.id);
             if (kuisView.editId === k.id) {
                 tutupFormKuis();
@@ -9266,13 +10322,55 @@ function tutupFormTO() {
     toView.editId = null;
 }
 
-function simpanFormTO(event) {
+// Mode server (Admin): POST /tryout atau PUT /tryout/{id}. Pengajar ditolak server (403) dan tombolnya tidak tampil.
+async function simpanTOServer(form, data) {
+    const editId = toView.editId;
+    const body = {
+        jenis: toView.jenis,
+        judul: data.judul,
+        kelasId: Number(data.kelasId) || null,
+        tanggal: data.tanggal,
+        waktu: data.waktu,
+        durasi: data.durasi,
+        jumlahSoal: data.jumlahSoal,
+        status: data.status,
+    };
+    const hasil = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+        () => (editId === null ? DelLearnApi.post('/tryout', body) : DelLearnApi.put(`/tryout/${editId}`, body)));
+    if (!hasil) {
+        return;
+    }
+    if (!hasil.ok) {
+        tampilkanGalatServer(form, TO_FIELDS, hasil);
+        tampilkanPesan('error', Object.keys(hasil.errors || {}).length ? `TO ${toView.jenis} belum tersimpan. Periksa kolom yang ditandai merah.` : hasil.pesan);
+        return;
+    }
+    const to = hasil.data.tryout;
+    const muat = await muatUlangServer('toLengkap');
+    if (editId === null) {
+        resetFilterTO(false);
+        toView.halaman = Math.ceil(getAllTO(toView.jenis).length / BARIS_PER_HALAMAN);
+    }
+    toView.dipilihId = to.id;
+    tutupFormTO();
+    renderTOTable();
+    tampilkanPesan(muat.ok ? 'success' : 'error', !muat.ok ? muat.pesan
+        : editId !== null ? `Perubahan "${to.judul}" berhasil disimpan.`
+            : `"${to.judul}" berhasil dijadwalkan pada ${formatTanggal(to.tanggal)}, ${to.waktu} WIB.`);
+    document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
+}
+
+async function simpanFormTO(event) {
     event.preventDefault();
     const form = event.target;
     const data = readTOForm(form);
     const errors = validateTO(data, toView.editId);
     if (!tampilkanErrorForm(form, TO_FIELDS, errors)) {
         tampilkanPesan('error', `TO ${toView.jenis} belum tersimpan. Periksa kolom yang ditandai merah.`);
+        return;
+    }
+    if (modeServer()) {
+        await simpanTOServer(form, data);
         return;
     }
     let hasil;
@@ -9313,7 +10411,21 @@ function hapusTO(id) {
         jenis: `jadwal TO ${t.jenis}`,
         nama: t.judul,
         dampak: kelas ? `Kelas ${kelas.nama}, ${formatTanggal(t.tanggal)}.` : '',
-        onConfirm: () => {
+        onConfirm: async () => {
+            if (modeServer()) {
+                const hasil = await DelLearnApi.del(`/tryout/${t.id}`);
+                if (!hasil.ok) {
+                    tampilkanPesan('error', hasil.pesan);
+                    return;
+                }
+                const muat = await muatUlangServer('toLengkap');
+                if (toView.editId === t.id) {
+                    tutupFormTO();
+                }
+                renderTOTable();
+                tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok ? `"${t.judul}" berhasil dihapus.` : muat.pesan);
+                return;
+            }
             deleteTO(t.id);
             if (toView.editId === t.id) {
                 tutupFormTO();
@@ -10094,13 +11206,17 @@ function renderDashboardChart(list) {
 
 function renderDashboard() {
     const list = getAllKelas();
-    const stats = getKelasStats(list);
+    // Mode server: angka kartu dari GET /dashboard (statistik dihitung server dengan rumus yang sama)
+    const server = modeServer() && dataServer.dashboard ? dataServer.dashboard.statistik : null;
+    const stats = server || getKelasStats(list);
     const aktif = list.filter(kelas => kelas.status === 'Aktif');
 
     // Kartu ringkasan
-    const tingkat = [...new Set(list.map(kelas => (String(kelas.tingkat).match(/\d+/) || [''])[0]))]
-        .filter(Boolean)
-        .sort((a, b) => a - b);
+    const tingkat = server
+        ? server.tingkat.map(String)
+        : [...new Set(list.map(kelas => (String(kelas.tingkat).match(/\d+/) || [''])[0]))]
+            .filter(Boolean)
+            .sort((a, b) => a - b);
     setText('dash-total-kelas', stats.totalKelas);
     setText('dash-persen-aktif', `${stats.persenAktif}% Aktif`);
     // ["7", "8", "9"] → "7, 8 & 9"
@@ -10109,12 +11225,23 @@ function renderDashboard() {
         : tingkat.join('');
     setText('dash-tingkat', tingkat.length ? `Tingkat Kelas ${daftarTingkat}` : 'Belum ada kelas');
     // Tenaga pendidik = pengajar berstatus Aktif di Data Pengajar
-    const pengajarAktif = getAllPengajar().filter(p => p.status === 'Aktif');
-    const perPengajar = getKelasPerPengajar(list);
-    const belumDitugaskan = pengajarAktif.filter(p => !(perPengajar[p.id] || []).length).length;
-    setText('dash-total-pengajar', pengajarAktif.length);
+    let jumlahPengajarAktif;
+    let belumDitugaskan;
+    let rasio;
+    if (server) {
+        jumlahPengajarAktif = server.pengajarAktif;
+        belumDitugaskan = server.belumDitugaskan;
+        rasio = server.rasioPeserta;
+    } else {
+        const pengajarAktif = getAllPengajar().filter(p => p.status === 'Aktif');
+        const perPengajar = getKelasPerPengajar(list);
+        jumlahPengajarAktif = pengajarAktif.length;
+        belumDitugaskan = pengajarAktif.filter(p => !(perPengajar[p.id] || []).length).length;
+        rasio = pengajarAktif.length ? Math.round(stats.totalPeserta / pengajarAktif.length) : 0;
+    }
+    setText('dash-total-pengajar', jumlahPengajarAktif);
     setText('dash-pengajar-status', belumDitugaskan ? `${belumDitugaskan} Belum Ditugaskan` : 'Semua Ditugaskan');
-    setText('dash-rasio', pengajarAktif.length ? Math.round(stats.totalPeserta / pengajarAktif.length) : 0);
+    setText('dash-rasio', rasio);
     setText('dash-total-peserta', stats.totalPeserta);
     setText('dash-rata-peserta', `Rata-rata ${stats.rataPeserta} / kelas`);
     setText('dash-kapasitas', `${stats.persenKapasitas.toFixed(1)}%`);
@@ -10169,10 +11296,13 @@ function renderTOMendatang() {
     }
     const kelasMap = Object.fromEntries(getAllKelas().map(k => [k.id, k]));
     const urut = (a, b) => `${a.tanggal} ${a.waktu}`.localeCompare(`${b.tanggal} ${b.waktu}`) || a.id - b.id;
-    const list = Object.keys(JENIS_TO).map(jenis => {
-        const belum = getAllTO(jenis).filter(t => t.status !== 'Selesai').sort(urut);
-        return belum.length ? { to: belum[0], lain: belum.length - 1 } : null;
-    }).filter(Boolean);
+    // Mode server: TO terdekat per jenis sudah dipilih server (GET /dashboard → toMendatang)
+    const list = modeServer() && dataServer.dashboard
+        ? dataServer.dashboard.toMendatang
+        : Object.keys(JENIS_TO).map(jenis => {
+            const belum = getAllTO(jenis).filter(t => t.status !== 'Selesai').sort(urut);
+            return belum.length ? { to: belum[0], lain: belum.length - 1 } : null;
+        }).filter(Boolean);
 
     box.innerHTML = list.length ? list.map(({ to: t, lain }) => {
         const kelas = kelasMap[t.kelasId];
@@ -10204,21 +11334,26 @@ function renderDistribusiModul() {
     if (!status) {
         return;
     }
-    const kelasIds = new Set(getAllKelas().map(k => k.id));
-    const modul = getAllModul().filter(m => kelasIds.has(m.kelasId));
-    const aktif = modul.filter(m => m.status === 'Aktif');
-    const draft = modul.length - aktif.length;
-    const jumlahKelas = new Set(aktif.map(m => m.kelasId)).size;
+    // { total, aktif, draft, kelasAktif, totalKelas } — mode server dari GET /dashboard → modul
+    let m = modeServer() && dataServer.dashboard ? dataServer.dashboard.modul : null;
+    if (!m) {
+        const kelasIds = new Set(getAllKelas().map(k => k.id));
+        const modul = getAllModul().filter(x => kelasIds.has(x.kelasId));
+        const aktif = modul.filter(x => x.status === 'Aktif');
+        m = { total: modul.length, aktif: aktif.length, draft: modul.length - aktif.length,
+            kelasAktif: new Set(aktif.map(x => x.kelasId)).size, totalKelas: kelasIds.size };
+    }
+    const draft = m.draft;
 
-    if (!modul.length) {
+    if (!m.total) {
         setText('dash-modul-text', 'Belum ada modul belajar. Unggah materi melalui menu Modul.');
     } else {
-        setText('dash-modul-text', `${aktif.length} dari ${modul.length} modul sudah aktif dan dapat diakses siswa di ${jumlahKelas} dari ${kelasIds.size} kelas.` +
+        setText('dash-modul-text', `${m.aktif} dari ${m.total} modul sudah aktif dan dapat diakses siswa di ${m.kelasAktif} dari ${m.totalKelas} kelas.` +
             (draft ? ` ${draft} modul masih berstatus Draft.` : ''));
     }
-    status.classList.toggle('status-inline-warning', modul.length > 0 && draft > 0);
-    status.classList.toggle('status-inline-muted', !modul.length);
-    status.innerHTML = !modul.length
+    status.classList.toggle('status-inline-warning', m.total > 0 && draft > 0);
+    status.classList.toggle('status-inline-muted', !m.total);
+    status.innerHTML = !m.total
         ? 'Belum Ada Modul'
         : draft
             ? `${iconHtml('info', 'icon-sm')}${draft} Modul Draft`
@@ -10281,23 +11416,18 @@ function initDashboardPage() {
 }
 
 /* =========================
-   10. LOGIN, SESSION & ROLE (SIMULASI FRONTEND)
-   PENTING: ini hanya simulasi untuk tugas client-side. Akun demo & password tertulis di file ini dan
-   session disimpan di localStorage, sehingga dapat dilihat/diubah siapa pun lewat DevTools.
-   Proteksi halaman di bawah BUKAN keamanan sungguhan — keamanan nyata harus dilakukan di server (backend).
+   10. LOGIN, SESSION & ROLE (BACKEND — Milestone 8)
+   Login, password, session, dan role ditentukan SERVER (POST /auth/login, GET /auth/me, POST /auth/logout).
+   Browser hanya menyimpan identitas pengguna di memori halaman (penggunaAktif) — tidak ada password atau
+   session di localStorage. Pembatasan halaman di bawah hanya untuk tampilan; data tetap dijaga server.
 ========================= */
 
+// Session simulasi lama (sebelum M8). Tidak dipakai lagi untuk login; hanya dibaca migrasi data lama (migrasiPesertaDemo).
 const AUTH_KEY = 'dellearn.auth.v1';
 // Pesan "tidak memiliki akses" dibawa ke dashboard role (sekali tampil)
 const AKSES_KEY = 'dellearn.akses';
 const PESAN_TANPA_AKSES = 'Anda tidak memiliki akses ke halaman ini.';
-
-// Akun demo. Pengajar & Peserta terhubung ke data yang sudah ada lewat ID (pengajarId / pesertaId).
-const AKUN_DEMO = [
-    { id: 'admin', email: 'admin@dellearn.id', password: 'admin123', role: 'admin', nama: 'Administrator DelLearn' },
-    { id: 'pengajar', email: 'pengajar@dellearn.id', password: 'guru123', role: 'pengajar', nama: 'Andi Saputra', mapel: 'Matematika', pengajarId: 1 },
-    { id: 'peserta', email: 'peserta@dellearn.id', password: 'siswa123', role: 'peserta', nama: 'Seftia Della', gender: 'Perempuan', kelas: 'Matematika SMP Kelas 8', pesertaId: 1 },
-];
+const PESAN_SESI_BERAKHIR = 'Sesi Anda telah berakhir atau akun tidak lagi aktif. Silakan masuk kembali.';
 
 // Dashboard = alamat dari folder utama project
 const ROLE_INFO = {
@@ -10347,6 +11477,7 @@ const AKSES_HALAMAN = {
     'aktivitas': ['peserta', 'pengajar', 'admin'],
 };
 
+// Session simulasi lama dari localStorage — HANYA untuk migrasi data lama (migrasiPesertaDemo), bukan untuk login.
 function bacaSession() {
     try {
         const raw = window.localStorage.getItem(AUTH_KEY);
@@ -10356,31 +11487,63 @@ function bacaSession() {
     }
 }
 
-// User yang sedang login, atau null. Session yang rusak / akun yang tidak dikenal dianggap belum login.
+// Pengguna yang sedang login menurut server (GET /auth/me atau POST /auth/login). null = belum login.
+let penggunaAktif = null;
+
+function setPenggunaAktif(user) {
+    penggunaAktif = user && ROLE_INFO[user.role]
+        ? {
+            isLoggedIn: true,
+            userId: user.id,
+            nama: user.nama,
+            email: user.email,
+            username: user.username || null,
+            role: user.role,
+            pengajarId: user.pengajarId ?? null,
+            pesertaId: user.pesertaId ?? null,
+            // Akun dengan password awal: semua halaman dialihkan ke ganti password (server juga memblokir API)
+            wajibGantiPassword: user.wajibGantiPassword === true,
+        }
+        : null;
+}
+
+const HALAMAN_GANTI_PASSWORD = 'pages/ganti-password.html';
+
+// Halaman pertama setelah login: ganti password bila masih memakai password awal, selain itu dashboard role
+function halamanAwalPengguna(user) {
+    return user && user.wajibGantiPassword ? urlHalaman(HALAMAN_GANTI_PASSWORD) : dashboardRole(user.role);
+}
+
+// API menjawab 403 "wajib ganti password" saat halaman terbuka → ke halaman ganti password
+function wajibGantiPassword() {
+    if (!halamanDialihkan && document.body.dataset.page !== 'ganti-password') {
+        pindahHalaman(urlHalaman(HALAMAN_GANTI_PASSWORD));
+    }
+}
+
+// User yang sedang login, atau null (salinan, agar tidak dapat diubah dari luar)
 function getCurrentUser() {
-    const session = bacaSession();
-    if (!session || session.isLoggedIn !== true) {
-        return null;
-    }
-    const akun = AKUN_DEMO.find(a => a.id === session.userId && a.role === session.role);
-    if (!akun) {
-        return null;
-    }
-    return { ...session, pengajarId: akun.pengajarId ?? null, pesertaId: akun.pesertaId ?? null };
+    return penggunaAktif ? { ...penggunaAktif } : null;
 }
 
 function isLoggedIn() {
-    return getCurrentUser() !== null;
+    return penggunaAktif !== null;
 }
 
-// Cari akun dari email atau ID pengguna (tidak membedakan huruf besar/kecil)
-function cariAkun(identitas) {
-    const kunci = String(identitas || '').trim().toLowerCase();
-    return AKUN_DEMO.find(a => a.email === kunci || a.id === kunci) || null;
+// Cek session ke server. Hasil { ok: true } (status login sudah diketahui, login atau tidak)
+// atau { ok: false, pesan } bila server tidak dapat dihubungi / bermasalah.
+async function muatSesi() {
+    const hasil = await DelLearnApi.get('/auth/me', { abaikan401: true });
+    if (hasil.ok) {
+        setPenggunaAktif(hasil.data && hasil.data.user);
+        return { ok: true };
+    }
+    setPenggunaAktif(null);
+    return hasil.status === 401 ? { ok: true } : { ok: false, pesan: hasil.pesan };
 }
 
-// Proses login. Hasil: { ok: true, user } atau { ok: false, pesan, errors: { identitas?, password? } }
-function login(identitas, password) {
+// Proses login ke server. Hasil: { ok: true, user } atau { ok: false, pesan, errors: { identitas?, password? } }
+async function login(identitas, password) {
     const errors = {};
     if (!String(identitas || '').trim()) {
         errors.identitas = 'Email / ID Pengguna wajib diisi.';
@@ -10391,37 +11554,23 @@ function login(identitas, password) {
     if (Object.keys(errors).length) {
         return { ok: false, errors, pesan: 'Lengkapi Email / ID Pengguna dan Password.' };
     }
-    const akun = cariAkun(identitas);
-    if (!akun) {
-        return { ok: false, errors: { identitas: 'Akun tidak ditemukan.' }, pesan: 'Akun tidak ditemukan. Periksa kembali Email / ID Pengguna.' };
+    const hasil = await DelLearnApi.post('/auth/login', { email: String(identitas).trim(), password: String(password) }, { abaikan401: true });
+    if (!hasil.ok) {
+        // Server memakai nama kolom "email" untuk Email / ID Pengguna
+        const galat = {};
+        if (hasil.errors.email) {
+            galat.identitas = hasil.errors.email;
+        }
+        if (hasil.errors.password) {
+            galat.password = hasil.errors.password;
+        }
+        return { ok: false, errors: galat, pesan: hasil.pesan };
     }
-    if (akun.password !== String(password)) {
-        return { ok: false, errors: { password: 'Password salah.' }, pesan: 'Password salah. Silakan coba lagi.' };
-    }
-    // Nama diambil dari Data Pengajar / Data Peserta bila ada, agar sama dengan data yang tampil di sistem
-    const sumber = akun.pengajarId ? getPengajarById(akun.pengajarId) : akun.pesertaId ? getPesertaById(akun.pesertaId) : null;
-    const session = {
-        isLoggedIn: true,
-        userId: akun.id,
-        nama: sumber ? sumber.nama : akun.nama,
-        email: akun.email,
-        role: akun.role,
-        loginAt: new Date().toISOString(),
-    };
-    try {
-        window.localStorage.setItem(AUTH_KEY, JSON.stringify(session));
-    } catch (error) {
-        return { ok: false, errors: {}, pesan: 'Session tidak dapat disimpan karena penyimpanan browser (localStorage) diblokir.' };
+    setPenggunaAktif(hasil.data && hasil.data.user);
+    if (!penggunaAktif) {
+        return { ok: false, errors: {}, pesan: 'Role akun tidak dikenali. Hubungi Admin.' };
     }
     return { ok: true, user: getCurrentUser() };
-}
-
-function hapusSession() {
-    try {
-        window.localStorage.removeItem(AUTH_KEY);
-    } catch (error) {
-        // localStorage tidak tersedia — tidak ada session yang perlu dihapus
-    }
 }
 
 // Alamat halaman relatif terhadap halaman yang sedang dibuka (folder utama atau folder pages/)
@@ -10443,8 +11592,49 @@ function pindahHalaman(url) {
     window.location.replace(url);
 }
 
-function logout() {
-    hapusSession();
+// Keluar: session di server diakhiri (POST /auth/logout). Bila server tidak dapat dihubungi, pengguna TIDAK
+// dianggap keluar (session server masih hidup) — pesan ditampilkan dan tombol dapat ditekan lagi.
+let sedangKeluar = false;
+async function logout() {
+    if (sedangKeluar) {
+        return;
+    }
+    sedangKeluar = true;
+    const tombol = document.getElementById('btn-keluar');
+    if (tombol) {
+        tombol.disabled = true;
+        tombol.setAttribute('aria-busy', 'true');
+    }
+    const hasil = await DelLearnApi.post('/auth/logout', undefined, { abaikan401: true });
+    if (hasil.ok || hasil.status === 401) {   // 401 = session memang sudah berakhir
+        setPenggunaAktif(null);
+        pindahHalaman(urlHalaman('pages/login.html'));
+        return;
+    }
+    sedangKeluar = false;
+    if (tombol) {
+        tombol.disabled = false;
+        tombol.removeAttribute('aria-busy');
+    }
+    const pesan = `Gagal keluar: ${hasil.pesan}`;
+    if (document.getElementById('page-alert')) {
+        tampilkanPesan('error', pesan);
+    } else {
+        window.alert(pesan);
+    }
+}
+
+// Session berakhir / akun dinonaktifkan saat halaman terbuka (API menjawab 401) → kembali ke login dengan pesan
+function sesiBerakhir() {
+    if (halamanDialihkan) {
+        return;
+    }
+    setPenggunaAktif(null);
+    try {
+        window.sessionStorage.setItem(AKSES_KEY, PESAN_SESI_BERAKHIR);
+    } catch (error) {
+        // sessionStorage tidak tersedia — pesan dilewati, pengalihan tetap berjalan
+    }
     pindahHalaman(urlHalaman('pages/login.html'));
 }
 
@@ -10482,10 +11672,19 @@ function jagaHalaman() {
     if (page === 'login') {
         const user = getCurrentUser();
         if (user) {
-            pindahHalaman(dashboardRole(user.role));
+            pindahHalaman(halamanAwalPengguna(user));
             return false;
         }
         return true;
+    }
+    // Ganti password: semua role yang sudah login
+    if (page === 'ganti-password') {
+        return requireAuth();
+    }
+    const user = getCurrentUser();
+    if (user && user.wajibGantiPassword) {
+        pindahHalaman(urlHalaman(HALAMAN_GANTI_PASSWORD));
+        return false;
     }
     return requireRole(AKSES_HALAMAN[page] || ['admin']);
 }
@@ -10714,15 +11913,38 @@ function initLoginPage() {
         tampilkanErrorForm(form, fields, hasil.errors || {});
     };
 
-    form.addEventListener('submit', event => {
+    // Pesan dari halaman sebelumnya (mis. sesi berakhir) atau server tidak dapat dihubungi saat halaman dibuka
+    let pesanAwal = null;
+    try {
+        pesanAwal = window.sessionStorage.getItem(AKSES_KEY);
+        window.sessionStorage.removeItem(AKSES_KEY);
+    } catch (error) {
+        pesanAwal = null;
+    }
+    if (pesanAwal) {
+        tampilkanError({ pesan: pesanAwal, errors: {} });
+    }
+
+    const tombol = form.querySelector('button[type="submit"]');
+    let sedangMasuk = false;
+    form.addEventListener('submit', async event => {
         event.preventDefault();
-        const hasil = login(form.elements.identitas.value, password.value);
+        if (sedangMasuk) {
+            return;   // klik ganda tidak mengirim login dua kali
+        }
+        sedangMasuk = true;
+        tombol.disabled = true;
+        tombol.setAttribute('aria-busy', 'true');
+        const hasil = await login(form.elements.identitas.value, password.value);
         if (!hasil.ok) {
+            sedangMasuk = false;
+            tombol.disabled = false;
+            tombol.removeAttribute('aria-busy');
             tampilkanError(hasil);
             return;
         }
         alert.hidden = true;
-        pindahHalaman(dashboardRole(hasil.user.role));
+        pindahHalaman(halamanAwalPengguna(hasil.user));
     });
 
     // Error kolom hilang saat kolom diisi lagi
@@ -10741,18 +11963,89 @@ function initLoginPage() {
         toggle.setAttribute('aria-label', tampil ? 'Sembunyikan password' : 'Tampilkan password');
         toggle.querySelector('.icon').className = `icon ${tampil ? 'i-eye-off' : 'i-eye'}`;
     });
+}
 
-    // Klik akun demo → isi email & password (tidak membuat akun baru)
-    document.querySelectorAll('[data-demo]').forEach(tombol => {
-        tombol.addEventListener('click', () => {
-            const akun = AKUN_DEMO.find(a => a.id === tombol.dataset.demo);
-            form.elements.identitas.value = akun.email;
-            password.value = akun.password;
-            fields.forEach(field => showFieldError(form, field, ''));
-            alert.hidden = true;
-            form.elements.identitas.focus();
+/* =========================
+   11b. HALAMAN GANTI PASSWORD (POST /auth/ganti-password)
+   Wajib untuk akun dengan password awal; aturan password diperiksa SERVER (pesan per kolom ditampilkan di sini).
+========================= */
+
+function initGantiPasswordPage() {
+    const form = document.getElementById('form-ganti-password');
+    const alert = document.getElementById('gp-alert');
+    const fields = ['passwordLama', 'passwordBaru', 'konfirmasiPassword'];
+    const user = getCurrentUser();
+
+    if (user && !user.wajibGantiPassword) {
+        setText('gp-deskripsi', 'Ganti password akun Anda. Setelah disimpan, gunakan password baru untuk masuk berikutnya.');
+    }
+
+    const tampilkanError = hasil => {
+        setText('gp-alert-text', hasil.pesan);
+        alert.hidden = false;
+        tampilkanErrorForm(form, fields, hasil.errors || {});
+    };
+
+    const tombol = form.querySelector('button[type="submit"]');
+    let sedangKirim = false;
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (sedangKirim) {
+            return;
+        }
+        const isian = Object.fromEntries(fields.map(field => [field, form.elements[field].value]));
+        const errors = {};
+        fields.forEach(field => {
+            if (!isian[field]) {
+                errors[field] = 'Kolom ini wajib diisi.';
+            }
+        });
+        if (!errors.konfirmasiPassword && isian.passwordBaru !== isian.konfirmasiPassword) {
+            errors.konfirmasiPassword = 'Konfirmasi password tidak sama dengan password baru.';
+        }
+        if (Object.keys(errors).length) {
+            tampilkanError({ pesan: 'Periksa kembali isian password.', errors });
+            return;
+        }
+        sedangKirim = true;
+        tombol.disabled = true;
+        tombol.setAttribute('aria-busy', 'true');
+        const hasil = await DelLearnApi.post('/auth/ganti-password', isian);
+        if (!hasil.ok) {
+            sedangKirim = false;
+            tombol.disabled = false;
+            tombol.removeAttribute('aria-busy');
+            if (!halamanDialihkan) {
+                tampilkanError(hasil);
+            }
+            return;
+        }
+        fields.forEach(field => {
+            form.elements[field].value = '';
+        });
+        setPenggunaAktif(hasil.data && hasil.data.user);
+        alert.hidden = true;
+        pindahHalaman(dashboardRole(getCurrentUser() ? getCurrentUser().role : 'admin'));
+    });
+
+    form.addEventListener('input', event => {
+        if (fields.includes(event.target.name)) {
+            showFieldError(form, event.target.name, '');
+        }
+    });
+
+    // Tampilkan / sembunyikan setiap kolom password
+    form.querySelectorAll('[data-lihat]').forEach(toggle => {
+        toggle.addEventListener('click', () => {
+            const input = document.getElementById(toggle.dataset.lihat);
+            const tampil = input.type === 'password';
+            input.type = tampil ? 'text' : 'password';
+            toggle.setAttribute('aria-pressed', String(tampil));
+            toggle.querySelector('.icon').className = `icon ${tampil ? 'i-eye-off' : 'i-eye'}`;
         });
     });
+
+    document.getElementById('btn-keluar').addEventListener('click', logout);
 }
 
 /* =========================
@@ -10817,8 +12110,99 @@ function getAktivitasKelas(kelasIds, untukPeserta = false) {
     return hasil;
 }
 
+// Kartu "Kelas yang Diampu" (data lokal & data server memakai tampilan yang sama)
+function kartuKelasPengajarHtml(kelas, jumlahPertemuan, selesai, jadwalPTS, jadwalPAS) {
+    return `
+            <article class="event-card">
+                <div class="event-head">
+                    <h3 class="event-title">${escapeHtml(kelas.nama)}</h3>
+                    <span class="badge ${kelas.status === 'Aktif' ? 'badge-success' : 'badge-muted'} badge-dot">${escapeHtml(kelas.status)}</span>
+                </div>
+                <ul class="meta-list">
+                    <li>${iconHtml('users')}${kelas.peserta} Peserta (kapasitas ${kelas.kapasitas})</li>
+                    <li>${iconHtml('calendar')}${jumlahPertemuan} Pertemuan · ${selesai} selesai</li>
+                    <li>${iconHtml('trophy')}TO PTS: ${escapeHtml(jadwalPTS)}</li>
+                    <li>${iconHtml('calendar-check')}TO PAS: ${escapeHtml(jadwalPAS)}</li>
+                </ul>
+                <progress class="progress" value="${selesai}" max="${jumlahPertemuan || 1}">${selesai} dari ${jumlahPertemuan} pertemuan</progress>
+                <div class="event-foot">
+                    <a href="pertemuan.html?kelas=${kelas.id}" class="btn btn-small">Pertemuan</a>
+                    <a href="detail-kelas.html?id=${kelas.id}" class="btn btn-small">Detail Kelas</a>
+                </div>
+            </article>`;
+}
+
+const PESAN_TANPA_KELAS_DIAMPU = '<p class="card-text">Belum ada kelas yang diampu. Admin dapat menugaskan kelas melalui menu Kelas.</p>';
+
+function itemPertemuanMendatangHtml(p, namaKelas, jumlahSiap, badgeHtml) {
+    return `
+        <li class="meeting-item">
+            <a class="meeting-left meeting-link" href="pertemuan.html?id=${p.id}">
+                <span class="meeting-number">${p.nomor}</span>
+                <span>
+                    <span class="meeting-title">Pertemuan ${p.nomor} · ${escapeHtml(p.judul)}</span>
+                    <span class="meeting-info">${escapeHtml(namaKelas)} · ${formatTanggal(p.tanggal)} · ${jumlahSiap}/${KOMPONEN_PERTEMUAN.length} komponen siap</span>
+                </span>
+            </a>
+            ${badgeHtml}
+        </li>`;
+}
+
+// Aktivitas terbaru dari GET /dashboard → bentuk daftarAktivitasHtml (teks sama dengan getAktivitasKelas)
+function aktivitasDariServer(list, untukPeserta = false) {
+    return list.map(a => {
+        if (a.jenis === 'pertemuan') {
+            return { icon: 'check-circle', judul: untukPeserta ? `Menyelesaikan Pertemuan ${a.nomor} · ${a.judul}` : `Pertemuan ${a.nomor} · ${a.judul} selesai`, meta: `${a.kelas} · ${formatTanggal(a.tanggal)}` };
+        }
+        if (a.jenis === 'modul') {
+            return { icon: 'file', judul: `Modul "${a.judul}" ${untukPeserta ? 'tersedia' : 'ditambahkan'}`, meta: `${a.kelas} · ${a.format}` };
+        }
+        if (a.jenis === 'tugas') {
+            return { icon: 'check-square', judul: `Tugas "${a.judul}" ${untukPeserta ? 'diberikan' : 'dibuat'}`, meta: `${a.kelas} · ${a.deadline ? `deadline ${formatTanggalWaktu(a.deadline)}` : 'tanpa deadline'}` };
+        }
+        return { icon: 'help', judul: `Kuis "${a.judul}" (${a.status})`, meta: `${a.kelas} · ${a.jumlahSoal} soal` };
+    });
+}
+
+// Dashboard Pengajar dari GET /dashboard (angka, kartu kelas, pertemuan mendatang, aktivitas dihitung server)
+function renderDashboardPengajarServer(user) {
+    const d = dataServer.dashboard;
+    const s = d.statistik;
+    setText('pengajar-sapaan', `Halo, ${user.nama} 👋`);
+    setText('pengajar-mapel', d.pengajar ? `Pengajar ${d.pengajar.mapel}` : 'Pengajar');
+    setText('pg-stat-kelas', s.kelas);
+    setText('pg-stat-kelas-info', `${s.kelasAktif} kelas aktif`);
+    setText('pg-stat-peserta', s.peserta);
+    setText('pg-stat-peserta-info', 'Dari Data Peserta');
+    setText('pg-stat-modul', s.modul);
+    setText('pg-stat-modul-info', `${s.modulAktif} aktif`);
+    setText('pg-stat-evaluasi', s.tugas + s.kuis);
+    setText('pg-stat-evaluasi-info', `${s.tugas} tugas · ${s.kuis} kuis`);
+
+    const jadwal = to => (to ? `${formatTanggal(to.tanggal)} · ${to.status}` : 'Belum dijadwalkan');
+    document.getElementById('pg-kelas-list').innerHTML = d.kelas.length
+        ? d.kelas.map(k => kartuKelasPengajarHtml(k, k.pertemuan, k.pertemuanSelesai, jadwal(k.to.PTS), jadwal(k.to.PAS))).join('')
+        : PESAN_TANPA_KELAS_DIAMPU;
+
+    // Status efektif dari server; penanda Override dari data pertemuan (modeAkses)
+    const badge = p => {
+        const penuh = getPertemuanById(p.id);
+        return `<span class="badge ${BADGE_STATUS_PERTEMUAN[p.statusEfektif] || 'badge-muted'} badge-dot">${escapeHtml(p.statusEfektif)}</span>${penuh && penuh.modeAkses === 'manual' ? ' <span class="badge badge-warning badge-override" title="Status diatur manual oleh Admin/Pengajar">Override</span>' : ''}`;
+    };
+    const mendatang = d.pertemuanMendatang.slice(0, 4);
+    document.getElementById('pg-pertemuan-list').innerHTML = mendatang.length
+        ? mendatang.map(p => itemPertemuanMendatangHtml(p, p.kelas, p.komponenSiap, badge(p))).join('')
+        : '<li class="table-empty">Tidak ada pertemuan mendatang.</li>';
+
+    document.getElementById('pg-aktivitas-list').innerHTML = daftarAktivitasHtml(aktivitasDariServer(d.aktivitas), 'Belum ada aktivitas.');
+}
+
 function initDashboardPengajarPage() {
     const user = getCurrentUser();
+    if (modeServer()) {
+        renderDashboardPengajarServer(user);
+        return;
+    }
     const kelasList = getKelasDiampu();
     const ids = kelasList.map(k => k.id);
     const milik = list => list.filter(item => ids.includes(item.kelasId));
@@ -10842,40 +12226,15 @@ function initDashboardPengajarPage() {
     document.getElementById('pg-kelas-list').innerHTML = kelasList.length ? kelasList.map(kelas => {
         const pertemuan = getPertemuanByKelas(kelas.id);
         const selesai = pertemuan.filter(p => statusPertemuan(p) === 'Selesai').length;
-        return `
-            <article class="event-card">
-                <div class="event-head">
-                    <h3 class="event-title">${escapeHtml(kelas.nama)}</h3>
-                    <span class="badge ${kelas.status === 'Aktif' ? 'badge-success' : 'badge-muted'} badge-dot">${escapeHtml(kelas.status)}</span>
-                </div>
-                <ul class="meta-list">
-                    <li>${iconHtml('users')}${kelas.peserta} Peserta (kapasitas ${kelas.kapasitas})</li>
-                    <li>${iconHtml('calendar')}${pertemuan.length} Pertemuan · ${selesai} selesai</li>
-                    <li>${iconHtml('trophy')}TO PTS: ${escapeHtml(jadwalTOSingkat(kelas.id, 'PTS'))}</li>
-                    <li>${iconHtml('calendar-check')}TO PAS: ${escapeHtml(jadwalTOSingkat(kelas.id, 'PAS'))}</li>
-                </ul>
-                <progress class="progress" value="${selesai}" max="${pertemuan.length || 1}">${selesai} dari ${pertemuan.length} pertemuan</progress>
-                <div class="event-foot">
-                    <a href="pertemuan.html?kelas=${kelas.id}" class="btn btn-small">Pertemuan</a>
-                    <a href="detail-kelas.html?id=${kelas.id}" class="btn btn-small">Detail Kelas</a>
-                </div>
-            </article>`;
-    }).join('') : '<p class="card-text">Belum ada kelas yang diampu. Admin dapat menugaskan kelas melalui menu Kelas.</p>';
+        return kartuKelasPengajarHtml(kelas, pertemuan.length, selesai, jadwalTOSingkat(kelas.id, 'PTS'), jadwalTOSingkat(kelas.id, 'PAS'));
+    }).join('') : PESAN_TANPA_KELAS_DIAMPU;
 
     // Pertemuan mendatang = belum selesai, tanggal terdekat dulu
     const mendatang = milik(getAllPertemuan()).filter(p => statusPertemuan(p) !== 'Selesai')
         .sort((a, b) => a.tanggal.localeCompare(b.tanggal) || a.nomor - b.nomor).slice(0, 4);
-    document.getElementById('pg-pertemuan-list').innerHTML = mendatang.length ? mendatang.map(p => `
-        <li class="meeting-item">
-            <a class="meeting-left meeting-link" href="pertemuan.html?id=${p.id}">
-                <span class="meeting-number">${p.nomor}</span>
-                <span>
-                    <span class="meeting-title">Pertemuan ${p.nomor} · ${escapeHtml(p.judul)}</span>
-                    <span class="meeting-info">${escapeHtml((getKelasById(p.kelasId) || { nama: '' }).nama)} · ${formatTanggal(p.tanggal)} · ${p.komponen.length}/${KOMPONEN_PERTEMUAN.length} komponen siap</span>
-                </span>
-            </a>
-            ${badgeStatusPertemuanHtml(p)}
-        </li>`).join('') : '<li class="table-empty">Tidak ada pertemuan mendatang.</li>';
+    document.getElementById('pg-pertemuan-list').innerHTML = mendatang.length
+        ? mendatang.map(p => itemPertemuanMendatangHtml(p, (getKelasById(p.kelasId) || { nama: '' }).nama, p.komponen.length, badgeStatusPertemuanHtml(p))).join('')
+        : '<li class="table-empty">Tidak ada pertemuan mendatang.</li>';
 
     document.getElementById('pg-aktivitas-list').innerHTML = daftarAktivitasHtml(getAktivitasKelas(ids), 'Belum ada aktivitas.');
 }
@@ -10951,7 +12310,7 @@ function kartuTOPesertaHtml(ctx, jenis, data) {
             </div>
             <ul class="meta-list">
                 <li>${iconHtml('calendar')}${to ? `${formatTanggal(to.tanggal)}, ${escapeHtml(to.waktu)} WIB` : 'Jadwal akan diumumkan'}</li>
-                ${to ? `<li>${iconHtml('clock')}${getSoalTO(to).length} soal · ${to.durasi} menit</li>` : ''}
+                ${to ? `<li>${iconHtml('clock')}${jumlahSoalItem('to', to)} soal · ${to.durasi} menit</li>` : ''}
                 <li>${iconHtml('book')}Materi: ${escapeHtml(labelCakupanTO(ctx.kelas.id, jenis))}</li>
             </ul>
             <div class="event-foot">
@@ -10986,6 +12345,79 @@ function getRiwayatPeserta(ctx, data = bacaDataBelajar()) {
         .map(r => ({ ...r, meta: `${r.meta} · ${formatTanggalWaktu(r.waktu)}` }));
 }
 
+// Dashboard Peserta dari GET /dashboard (progres, lanjut belajar, statistik, nilai akhir, TO, riwayat dihitung server)
+function renderDashboardPesertaServer(ctx) {
+    const d = dataServer.dashboard;
+    const { kelas } = ctx;
+    const progres = d.progres || { total: 0, selesai: 0, persen: 0 };
+    setText('ps-kelas-nama', kelas.nama);
+    setText('ps-kelas-pengajar', `Pengajar: ${d.kelas ? d.kelas.pengajar : namaPengajarKelas(kelas)}`);
+    setText('ps-kelas-info', `${progres.selesai} dari ${progres.total} materi & evaluasi dikerjakan`);
+    setText('ps-kelas-progress-text', `${progres.persen}%`);
+    const bar = document.getElementById('ps-kelas-progress');
+    bar.value = progres.persen;
+    bar.textContent = `${progres.persen}%`;
+
+    const box = document.getElementById('ps-lanjut');
+    const l = d.lanjut;
+    box.innerHTML = l ? `
+            <p class="eyebrow">Pertemuan ${l.pertemuan.nomor} · ${escapeHtml(l.status)}</p>
+            <h3 class="lanjut-title">${escapeHtml(l.pertemuan.judul)}</h3>
+            <div class="progress-head">
+                <span>Progress</span>
+                <span class="progress-value">${l.progres.persen}%</span>
+            </div>
+            <progress class="progress" value="${l.progres.persen}" max="100">${l.progres.persen}%</progress>
+            <p class="cell-meta">${l.berikut ? `Berikutnya: ${escapeHtml(l.berikut.judul)}` : 'Semua bagian pertemuan ini sudah dikerjakan.'}</p>
+            <a href="pertemuan-saya.html?id=${l.pertemuan.id}" class="btn btn-primary" id="btn-tampilkan-pembelajaran">Tampilkan Pembelajaran</a>`
+        : '<p class="card-text">Pengajar belum menerbitkan materi untuk kelas Anda.</p>';
+
+    const st = d.statistik;
+    setText('ps-stat-modul', `${st.modul.selesai} / ${st.modul.total}`);
+    setText('ps-stat-kuis', `${st.kuis.selesai} / ${st.kuis.total}`);
+    setText('ps-stat-nilai', st.nilaiAkhir !== null ? formatNilai(st.nilaiAkhir) : '–');
+    setText('ps-stat-nilai-info', st.nilaiAkhir !== null ? 'Nilai akhir (bobot 20/20/30/30)' : 'Belum lengkap');
+    setText('ps-stat-progress', `${st.progres}%`);
+
+    // Kartu TO: data & status dari server (bentuk item sama dengan getTOPeserta)
+    const kartuTO = jenis => {
+        const t = d.to && d.to[jenis];
+        const to = t ? t.to : null;
+        return `
+        <article class="event-card">
+            <div class="event-head">
+                <h3 class="event-title">${to ? escapeHtml(to.judul) : `TO ${jenis}`}</h3>
+                ${t ? badgeStatusPeserta(t.status) : '<span class="badge badge-muted badge-dot">Belum dijadwalkan</span>'}
+            </div>
+            <ul class="meta-list">
+                <li>${iconHtml('calendar')}${to ? `${formatTanggal(to.tanggal)}, ${escapeHtml(to.waktu)} WIB` : 'Jadwal akan diumumkan'}</li>
+                ${to ? `<li>${iconHtml('clock')}${to.jumlahSoal} soal · ${to.durasi} menit</li>` : ''}
+                <li>${iconHtml('book')}Materi: ${escapeHtml(labelCakupanTO(kelas.id, jenis))}</li>
+            </ul>
+            <div class="event-foot">
+                <span class="${t && t.skor !== null ? 'status-inline' : 'text-secondary'}">${t && t.skor !== null ? `Nilai ${t.skor}` : `Simulasi ${escapeHtml(JENIS_TO[jenis].nama)}`}</span>
+                <a href="to-${jenis.toLowerCase()}-saya.html" class="btn btn-small">Lihat TO ${jenis}</a>
+            </div>
+        </article>`;
+    };
+    document.getElementById('ps-to-list').innerHTML = kartuTO('PTS') + kartuTO('PAS');
+
+    // Aktivitas terbaru: riwayat belajar peserta (teks sama dengan getRiwayatPeserta); bila belum ada, materi terbaru kelas
+    const ikon = { pretest: 'help', aktivitas: 'star', latihan: 'check-square', kuis: 'trophy', to: 'calendar-check', tugas: 'pencil', modul: 'file' };
+    const riwayat = (d.riwayat || []).filter(r => ikon[r.jenis]).map(r => {
+        if (r.jenis === 'modul') {
+            return { icon: 'file', judul: `Selesai mempelajari modul: ${r.judul}`, meta: 'Modul ditandai sudah dipelajari', waktu: r.waktu };
+        }
+        if (r.jenis === 'tugas') {
+            const dinilai = r.status === 'Dinilai';
+            return { icon: 'pencil', judul: `${dinilai ? 'Tugas dinilai' : 'Mengumpulkan tugas'}: ${r.judul}`, meta: dinilai ? `Nilai ${r.nilai}` : 'Menunggu penilaian pengajar', waktu: r.waktu };
+        }
+        return { icon: ikon[r.jenis], judul: `Menyelesaikan ${LABEL_JENIS_KERJA[r.jenis]}: ${r.judul}`, meta: `Nilai ${r.nilai}`, waktu: r.waktu };
+    }).map(r => ({ ...r, meta: `${r.meta} · ${formatTanggalWaktu(r.waktu)}` }));
+    document.getElementById('ps-aktivitas-list').innerHTML = daftarAktivitasHtml(
+        riwayat.length ? riwayat : aktivitasDariServer(d.terbaruKelas || [], true), 'Belum ada aktivitas.');
+}
+
 function initDashboardPesertaPage() {
     const ctx = getKonteksPeserta();
     // Nama & gender selalu dari Data Peserta terbaru (bukan dari session yang mungkin lama)
@@ -10995,6 +12427,10 @@ function initDashboardPesertaPage() {
         setText('peserta-profil', `NIS ${ctx.peserta.nis}${ctx.peserta.gender ? ` · Gender: ${ctx.peserta.gender}` : ''} · Yuk lanjutkan belajar hari ini.`);
     }
     if (!siapkanHalamanPeserta(ctx)) {
+        return;
+    }
+    if (modeServer()) {
+        renderDashboardPesertaServer(ctx);
         return;
     }
     const { kelas, pertemuan, peserta } = ctx;
@@ -11066,6 +12502,9 @@ function badgeStatusPeserta(status) {
 // Status satu item untuk seorang peserta: { status, skor, tuntas, hasil }
 // tuntas = sudah pernah diselesaikan (dipakai untuk progress); Latihan/Aktivitas yang sedang diulang tetap tuntas
 function statusItemPeserta(pesertaId, jenis, item, hasilList = getAllHasil(), progresList = getKoleksi('progresmodul')) {
+    if (modeServer() && (item.statusSaya !== undefined || item.progres !== undefined || item.statusPeserta !== undefined)) {
+        return statusItemServer(jenis, item);
+    }
     if (jenis === 'modul') {
         const p = progresList.find(x => x.pesertaId === pesertaId && x.modulId === item.id);
         const status = p ? p.status : 'Belum dipelajari';
@@ -11090,6 +12529,34 @@ function statusItemPeserta(pesertaId, jenis, item, hasilList = getAllHasil(), pr
         tuntas: h.status === 'Selesai' || pernahSelesai,
         hasil: h,
     };
+}
+
+// Mode server: status yang sudah dihitung server untuk peserta yang login (bentuk sama dengan statusItemPeserta)
+function statusItemServer(jenis, item) {
+    if (jenis === 'modul') {
+        const status = item.progres ? item.progres.status : 'Belum dipelajari';
+        return { status, skor: null, tuntas: status === 'Selesai', hasil: item.progres || null };
+    }
+    if (jenis === 'tugas') {
+        const h = item.pengumpulanSaya ? { ...item.pengumpulanSaya, lampiran: item.pengumpulanSaya.file } : null;
+        return { status: item.statusPeserta || (h ? h.status : 'Belum dikumpulkan'), skor: h && h.status === 'Dinilai' ? h.nilai : null, tuntas: Boolean(h), hasil: h };
+    }
+    const s = item.statusSaya;
+    if (!s) {
+        return { status: 'Belum dikerjakan', skor: null, tuntas: false, hasil: null };
+    }
+    return { status: s.status, skor: s.skor ?? null, tuntas: Boolean(s.tuntas), hasil: s.hasil ? s : null };
+}
+
+// Jumlah soal/butir item untuk peserta: mode server memakai jumlah dari server (soal & kunci tidak dikirim ke peserta)
+function jumlahSoalItem(jenis, it) {
+    if (it.soalTersedia !== undefined || it.jumlahButir !== undefined) {
+        return it.soalTersedia ?? it.jumlahButir;
+    }
+    if (jenis === 'aktivitas') {
+        return jumlahButirAktivitas(it);
+    }
+    return jenis === 'kuis' ? getSoalKuis(it).length : jenis === 'to' ? getSoalTO(it).length : (it.soal || []).length;
 }
 
 // Urutan isi setiap pertemuan (sesuai PERANCANGAN.md: Pretest → Modul → Aktivitas → Latihan → Kuis), ditambah Tugas
@@ -11222,6 +12689,9 @@ function cekKunciPeserta(jenis, itemId) {
     if (!user || user.role !== 'peserta') {
         return null;
     }
+    if (modeServer()) {
+        return kunciServerPeserta(jenis, itemId);
+    }
     const ctx = getKonteksPeserta();
     if (!ctx.kelas) {
         return null;
@@ -11254,6 +12724,35 @@ function cekKunciPeserta(jenis, itemId) {
         }
     }
     return null;
+}
+
+// Mode server: kunci jadwal & alur dihitung server (item.akses). Belum Dimulai / terkunci alur → kembali ke halaman pertemuan.
+function kunciServerPeserta(jenis, itemId) {
+    const id = Number(itemId);
+    const item = jenis === 'modul' ? getAllModul().find(m => m.id === id) : [...getAllEvaluasi(), ...getAllKuis()].find(e => e.id === id);
+    if (!item || !item.akses || !item.pertemuanId) {
+        return null;
+    }
+    const a = item.akses;
+    const jadwal = a.jadwal || a.status;
+    const href = `pertemuan-saya.html?id=${item.pertemuanId}`;
+    if (jadwal === 'Belum Dimulai') {
+        return { alasan: a.alasan || a.alasanKunci, href };
+    }
+    return jadwal === 'Berjalan' && a.terkunci ? { alasan: a.alasanKunci || a.alasan, href } : null;
+}
+
+// Mode server: kalimat langkah berikutnya dari alur pertemuan yang dihitung server (GET /pertemuan/{id}/alur)
+async function pesanLangkahBerikutServer(pertemuanId) {
+    const h = await DelLearnApi.get(`/pertemuan/${pertemuanId}/alur`);
+    if (!h.ok) {
+        return '';
+    }
+    if (h.data.tuntas) {
+        return '🎉 Seluruh langkah pertemuan ini selesai — hasilmu sudah masuk ke Penilaian.';
+    }
+    const g = GRUP_PERTEMUAN.find(x => x.key === h.data.berikut);
+    return g ? `➡️ Langkah berikutnya: ${g.emoji} ${g.label}.` : '';
 }
 
 // Kalimat singkat setelah menyelesaikan sesuatu: langkah apa yang kini terbuka / pembelajaran selesai
@@ -11336,9 +12835,9 @@ function infoItemPeserta(x) {
     }
     if (x.jenis === 'aktivitas' && TIPE_AKTIVITAS[it.tipe]) {
         const h = x.hasil;
-        return `${TIPE_AKTIVITAS[it.tipe].ikon} ${TIPE_AKTIVITAS[it.tipe].judul} · ${jumlahButirAktivitas(it)} bagian${h ? ` · ${h.percobaan || 1}× percobaan` : ''}`;
+        return `${TIPE_AKTIVITAS[it.tipe].ikon} ${TIPE_AKTIVITAS[it.tipe].judul} · ${jumlahSoalItem('aktivitas', it)} bagian${h ? ` · ${h.percobaan || 1}× percobaan` : ''}`;
     }
-    const jumlah = x.jenis === 'kuis' ? getSoalKuis(it).length : it.soal.length;
+    const jumlah = jumlahSoalItem(x.jenis, it);
     const durasi = Number(it.durasi) || 0;
     return `${jumlah} soal · ${durasi ? `${durasi} menit` : 'tanpa batas waktu'}`;
 }
@@ -11706,6 +13205,9 @@ function urlPdfModul(m) {
     if (m.file.data) {
         return m.file.data;
     }
+    if (m.file.url) {
+        return DelLearnApi.urlBerkas(m.file.url);   // PDF tersimpan di server
+    }
     return PDF_CONTOH.includes(m.file.nama) ? urlHalaman(`assets/pdf/${m.file.nama}`) : null;
 }
 
@@ -11732,8 +13234,8 @@ function renderBacaModul(ctx, m) {
         ${badgeStatusPeserta(progres ? progres.status : 'Belum dipelajari')}`;
     setText('bm-deskripsi', m.deskripsi || '');
     const isi = [];
-    if (m.gambar && m.gambar.data) {
-        isi.push(`<figure class="materi-gambar"><img src="${m.gambar.data}" alt="${escapeHtml(m.gambar.keterangan || `Gambar materi ${m.judul}`)}">${m.gambar.keterangan ? `<figcaption>${escapeHtml(m.gambar.keterangan)}</figcaption>` : ''}</figure>`);
+    if (m.gambar && (m.gambar.data || m.gambar.url)) {
+        isi.push(`<figure class="materi-gambar"><img src="${escapeHtml(srcBerkas(m.gambar))}" alt="${escapeHtml(m.gambar.keterangan || `Gambar materi ${m.judul}`)}">${m.gambar.keterangan ? `<figcaption>${escapeHtml(m.gambar.keterangan)}</figcaption>` : ''}</figure>`);
     }
     let pdf = null;
     if (m.format === 'Upload PDF') {
@@ -11789,6 +13291,58 @@ function renderBacaModul(ctx, m) {
     kembali.href = p ? `pertemuan-saya.html?id=${p.id}` : 'modul-saya.html';
 }
 
+// Mode server: progres dicatat lewat PUT /modul/{id}/progres (server menolak bila pertemuan tidak Berjalan / terkunci)
+async function catatProgresModulServer(m, status) {
+    const hasil = await DelLearnApi.put(`/modul/${m.id}/progres`, { status });
+    if (hasil.ok) {
+        const muat = await muatUlangServer('belajar');
+        return { ...hasil, muatOk: muat.ok, pesanMuat: muat.pesan };
+    }
+    return hasil;
+}
+
+function initBacaModulServer(ctx, m) {
+    const modulTerbaru = () => getModulPeserta(ctx).find(x => x.id === m.id) || m;
+    renderBacaModul(ctx, m);
+    // Membuka modul = "Sedang dipelajari" (status Selesai tidak turun; jadwal tertutup → tidak dicatat, modul tetap dibaca)
+    if (!m.progres && !cekAksesAksiPeserta(m.pertemuanId)) {
+        catatProgresModulServer(m, 'Sedang dipelajari').then(hasil => {
+            if (hasil.ok) {
+                renderBacaModul(ctx, modulTerbaru());
+            } else {
+                tampilkanPesan('error', `Progres membaca belum tercatat: ${hasil.pesan}`);
+            }
+        });
+    }
+    const tombol = document.getElementById('btn-tandai-modul');
+    tombol.addEventListener('click', async () => {
+        const tutup = cekAksesAksiPeserta(m.pertemuanId);
+        if (tutup) {
+            renderBacaModul(ctx, modulTerbaru());
+            tampilkanPesan('error', `Modul tidak dapat ditandai selesai. ${tutup}`);
+            return;
+        }
+        const hasil = await kirimPerubahan(tombol, () => catatProgresModulServer(m, 'Selesai'));
+        if (!hasil) {
+            return;
+        }
+        if (!hasil.ok || !hasil.data.dicatat) {
+            renderBacaModul(ctx, modulTerbaru());
+            tampilkanPesan('error', `Modul tidak dapat ditandai selesai. ${hasil.ok ? hasil.data.alasan : hasil.pesan}`);
+            return;
+        }
+        renderBacaModul(ctx, modulTerbaru());
+        if (!hasil.muatOk) {
+            tampilkanPesan('error', hasil.pesanMuat);
+            return;
+        }
+        const grup = m.pertemuanId ? getKontenPertemuanPeserta(ctx.peserta.id, m.pertemuanId) : [];
+        const modulSelesai = (grup.find(g => g.key === 'modul') || { items: [] }).items.every(x => x.tuntas);
+        const adaAktivitas = (grup.find(g => g.key === 'aktivitas') || { items: [] }).items.length > 0;
+        tampilkanPesan('success', `Modul "${m.judul}" ditandai selesai.${modulSelesai && adaAktivitas ? ' 🔓 Aktivitas Interaktif kini terbuka.' : modulSelesai ? '' : ' Selesaikan modul lain pada pertemuan ini untuk membuka Aktivitas Interaktif.'}`);
+    });
+}
+
 function initBacaModulPage() {
     const ctx = getKonteksPeserta();
     if (!siapkanHalamanPeserta(ctx)) {
@@ -11806,6 +13360,10 @@ function initBacaModulPage() {
         return;
     }
     document.title = `${m.judul} — Modul — DelLearn`;
+    if (modeServer()) {
+        initBacaModulServer(ctx, m);
+        return;
+    }
     setProgresModul(ctx.peserta.id, m.id, 'Sedang dipelajari');
     renderBacaModul(ctx, m);
     document.getElementById('btn-tandai-modul').addEventListener('click', () => {
@@ -11928,7 +13486,7 @@ function renderFormTugasSaya(t, h) {
         : file ? `${tugasSayaView.file !== undefined ? 'File dipilih' : 'File tersimpan'}: ${file.nama} (${formatUkuran(file.ukuran)})` : 'Belum ada file dipilih.');
     const preview = document.getElementById('tugas-file-preview');
     preview.hidden = !file;
-    const kunci = file ? `${file.nama}|${file.fileId || (file.data || '').length}` : '';
+    const kunci = file ? `${file.nama}|${file.fileId || file.id || (file.data || '').length}|${file.ukuran}` : '';
     if (file && preview.dataset.kunci !== kunci) {
         preview.dataset.kunci = kunci;
         tampilkanFileTugas(preview, file, { judul: 'Preview file jawaban' });
@@ -11937,6 +13495,71 @@ function renderFormTugasSaya(t, h) {
         preview.innerHTML = '';
     }
     setText('btn-kirim-tugas-teks', h ? 'Perbarui Jawaban' : 'Kumpulkan Jawaban');
+}
+
+// Mode server: Ketik → POST /tugas/{id}/kumpul { metode: 'ketik', teks }. Upload → file yang baru dipilih diunggah ke
+// POST /tugas/{id}/berkas, lalu POST /tugas/{id}/kumpul { metode: 'upload', berkasId } (file yang sudah terkirim dipakai
+// lagi bila tidak diganti). Waktu kumpul, keterlambatan, batas file & boleh-tidaknya kirim ulang ditentukan server.
+async function kumpulkanTugasServer(ctx, form, metode, isiAwal) {
+    const id = tugasSayaView.dipilih;
+    const lama = getHasil(ctx.peserta.id, 'tugas', id);
+    ['teks', 'file'].forEach(fl => showFieldError(form, fl, ''));
+    const body = { metode };
+    if (metode === 'ketik') {
+        body.teks = form.elements.teks.value;
+    } else {
+        const file = tugasSayaView.file !== undefined ? tugasSayaView.file : (lama && lama.metode === 'upload' ? lama.lampiran : null);
+        if (!file) {
+            showFieldError(form, 'file', 'Pilih file jawaban terlebih dahulu.');
+            tampilkanPesan('error', 'Tugas belum terkirim. Pilih file jawaban terlebih dahulu.');
+            return;
+        }
+        body.berkasId = file.berkas ? null : file.id;
+    }
+    const hasil = await kirimPerubahan(document.getElementById('btn-kirim-tugas'), async () => {
+        if (metode === 'upload' && body.berkasId === null) {
+            const data = new FormData();
+            data.append('file', tugasSayaView.file.berkas);
+            const unggah = await DelLearnApi.unggah(`/tugas/${id}/berkas`, data);
+            if (!unggah.ok) {
+                return unggah;
+            }
+            body.berkasId = unggah.data.berkas.id;
+        }
+        return DelLearnApi.post(`/tugas/${id}/kumpul`, body);
+    });
+    if (!hasil) {
+        return;
+    }
+    if (!hasil.ok) {
+        const errors = hasil.errors || {};
+        const pesan = errors.teks || errors.file || errors.metode || hasil.pesan;
+        if (hasil.status === 422) {
+            const field = errors.teks ? 'teks' : metode === 'upload' ? 'file' : 'teks';
+            showFieldError(form, field, pesan);
+            if (field === 'teks') {
+                form.elements.teks.focus();
+            }
+        } else if (hasil.status === 403 || hasil.status === 409) {
+            // Tugas ditutup / sudah dinilai / pertemuan ditutup saat halaman terbuka → tampilkan keadaan terbaru
+            tugasSayaView.file = undefined;
+            await muatUlangServer('belajar');
+            renderTugasSaya(ctx);
+        }
+        tampilkanPesan('error', `Tugas belum terkirim. ${pesan}`);
+        return;
+    }
+    const p = hasil.data.pengumpulan;
+    tugasSayaView.file = undefined;
+    const muat = await muatUlangServer('belajar');
+    isiAwal();
+    renderTugasSaya(ctx);
+    if (!muat.ok) {
+        tampilkanPesan('error', muat.pesan);
+        return;
+    }
+    tampilkanPesan('success', `✓ Jawaban tugas "${(getTugasById(id) || { judul: '' }).judul}" berhasil dikumpulkan ${formatTanggalWaktu(p.dikumpulkan)} (${LABEL_METODE_JAWABAN[p.metode]}).`);
+    document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
 }
 
 function initTugasSayaPage() {
@@ -11987,7 +13610,10 @@ function initTugasSayaPage() {
         }
         const err = validateFileTugas({ nama: file.name, ukuran: file.size }, 'jawaban', { butuhIsi: false });
         tugasSayaView.fileDitolak = err;
-        if (!err) {
+        if (!err && modeServer()) {
+            // Mode server: file disimpan di memori halaman, baru diunggah ke server saat "Kumpulkan Jawaban"
+            tugasSayaView.file = { nama: file.name, ukuran: file.size, tipe: file.type || MIME_FILE[ekstensiFile(file.name)] || '', berkas: file };
+        } else if (!err) {
             tugasSayaView.proses = true;
             renderTugasSaya(ctx);
             try {
@@ -12003,7 +13629,7 @@ function initTugasSayaPage() {
         renderTugasSaya(ctx);
         showFieldError(form, 'file', tugasSayaView.fileDitolak);
     });
-    form.addEventListener('submit', event => {
+    form.addEventListener('submit', async event => {
         event.preventDefault();
         if (tugasSayaView.proses) {
             tampilkanPesan('error', 'File jawaban masih disimpan. Tunggu sebentar, lalu kumpulkan lagi.');
@@ -12014,6 +13640,10 @@ function initTugasSayaPage() {
         if (metode === 'upload' && tugasSayaView.fileDitolak) {
             showFieldError(form, 'file', tugasSayaView.fileDitolak);
             tampilkanPesan('error', `Tugas belum terkirim. ${tugasSayaView.fileDitolak}`);
+            return;
+        }
+        if (modeServer()) {
+            await kumpulkanTugasServer(ctx, form, metode, isiAwal);
             return;
         }
         const lama = getHasil(ctx.peserta.id, 'tugas', tugasSayaView.dipilih);
@@ -12108,10 +13738,170 @@ function alasanTidakBisaMulai() {
     if (jenis === 'to' && data.item.status === 'Selesai' && !(hasil && hasil.status === 'Sedang dikerjakan')) {
         return `TO ${data.item.jenis} ini sudah berakhir.`;
     }
-    if (!data.soal.length) {
+    if (!jumlahSoalKerja()) {
         return 'Belum ada soal. Pengajar perlu menambahkan soal terlebih dahulu.';
     }
+    // Mode server: hak mulai dihitung server (jadwal, kunci alur, sekali kerja, kuis ditutup, TO berakhir)
+    const a = data.item.akses;
+    if (modeServer() && a && !a.bolehMulai && !(hasil && hasil.status === 'Sedang dikerjakan')) {
+        return a.alasan || 'Pengerjaan ini tidak dapat dimulai.';
+    }
     return '';
+}
+
+// Jumlah soal item yang dikerjakan (mode server: dari server, karena soal baru dikirim saat pengerjaan dimulai)
+function jumlahSoalKerja() {
+    const d = kerjaView.data;
+    return d.jumlahSoal ?? d.soal.length;
+}
+
+// ---- Pengerjaan peserta di server (Tahap 5): mulai → simpan jawaban per soal → selesai; dinilai server ----
+// Percobaan server → bentuk hasil lama { id, status, soal, jawaban, … }. Kunci & pembahasan hanya ada setelah selesai.
+// Sisa waktu dari server (sisaDetik) → batasMs; jam browser hanya menghitung mundur.
+function hasilDariPercobaan(pc, statusSaya = null) {
+    const soal = [];
+    const jawaban = [];
+    (pc.soal || []).forEach(s => {
+        if (s.tipe === 'jodoh') {
+            const posisi = tok => s.kanan.findIndex(k => k.token === tok);
+            const kunciPer = Object.fromEntries((s.kunci || []).map(k => [k.kiriId, posisi(k.pilihan)]));
+            const jawabPer = Object.fromEntries((s.jawaban || []).map(k => [k.kiriId, k.pilihan === null ? null : posisi(k.pilihan)]));
+            soal.push({
+                tipe: 'jodoh', teks: s.teks, kiri: s.kiri.map(k => k.teks), opsi: s.kanan.map(k => k.teks),
+                kunci: s.kunci ? s.kiri.map(k => kunciPer[k.id] ?? -1) : null, pembahasan: s.pembahasan || '',
+                soalId: s.soalId, kiriId: s.kiri.map(k => k.id), token: s.kanan.map(k => k.token),
+            });
+            jawaban.push(s.kiri.map(k => (jawabPer[k.id] === undefined || jawabPer[k.id] === null || jawabPer[k.id] < 0 ? null : jawabPer[k.id])));
+        } else {
+            const idx = id => s.opsi.findIndex(o => o.id === id);
+            soal.push({
+                tipe: s.tipe, teks: s.teks, opsi: s.opsi.map(o => o.teks), kunci: s.kunci !== undefined && s.kunci !== null ? idx(s.kunci) : null,
+                pembahasan: s.pembahasan || '', soalId: s.soalId, opsiId: s.opsi.map(o => o.id),
+            });
+            jawaban.push(s.jawaban === null || s.jawaban === undefined ? null : idx(s.jawaban));
+        }
+    });
+    const n = pc.hasil || {};
+    return {
+        id: pc.id, server: true, status: pc.status, mulai: pc.mulai, selesai: pc.selesai, durasi: pc.batasMenit,
+        batasMs: pc.sisaDetik !== null && pc.sisaDetik !== undefined ? Date.now() + pc.sisaDetik * 1000 : null,
+        soal, jawaban, percobaan: pc.percobaanKe, skor: n.skor ?? null, benar: n.benar ?? null, salah: n.salah ?? null,
+        kosong: n.kosong ?? null, total: n.total ?? null, skorTerbaik: statusSaya ? statusSaya.skorTerbaik : null,
+    };
+}
+
+// Muat ulang item (status & hak mulai terbaru) setelah mulai/selesai
+async function segarkanItemKerja() {
+    const h = await DelLearnApi.get(`/evaluasi/${kerjaView.data.item.id}`);
+    if (h.ok) {
+        kerjaView.data.item = petakanItemPeserta(h.data.evaluasi);
+        if (kerjaView.hasil && kerjaView.hasil.server && kerjaView.data.item.statusSaya) {
+            kerjaView.hasil.skorTerbaik = kerjaView.data.item.statusSaya.skorTerbaik;
+        }
+    }
+}
+
+async function mulaiKerjaServer() {
+    const tombol = document.getElementById('btn-mulai-kerja');
+    const r = await kirimPerubahan(tombol, () => DelLearnApi.post(`/evaluasi/${kerjaView.data.item.id}/mulai`));
+    if (!r) {
+        return;
+    }
+    if (!r.ok) {
+        await segarkanItemKerja();
+        renderIntroKerja();
+        tampilkanPesan('error', r.pesan);
+        return;
+    }
+    kerjaView.hasil = hasilDariPercobaan(r.data.percobaan, kerjaView.data.item.statusSaya);
+    kerjaView.simpan = Promise.resolve();
+    sembunyikanPesan();
+    const kosong = kerjaView.hasil.jawaban.findIndex(j => !jawabanLengkap(j));
+    kerjaView.nomor = kosong === -1 ? 0 : kosong;
+    tampilkanBagianKerja('soal');
+    renderSoalKerja();
+    mulaiTimer();
+}
+
+// Simpan satu jawaban ke server (antre berurutan). Tampilan langsung berubah; bila server menolak, jawaban dikembalikan.
+function simpanPilihanServer(nomor, pilihan) {
+    const h = kerjaView.hasil;
+    const s = h.soal[nomor];
+    const lama = h.jawaban[nomor];
+    h.jawaban[nomor] = pilihan;
+    const body = s.tipe === 'jodoh'
+        ? { soalId: s.soalId, pasangan: s.kiriId.map((kiriId, i) => ({ kiriId, pilihan: pilihan[i] === null || pilihan[i] === undefined ? null : s.token[pilihan[i]] })) }
+        : { soalId: s.soalId, opsiId: pilihan === null ? null : s.opsiId[pilihan] };
+    kerjaView.simpan = (kerjaView.simpan || Promise.resolve())
+        .then(() => DelLearnApi.put(`/percobaan/${h.id}/jawaban`, body))
+        .then(r => {
+            if (r.ok) {
+                if (r.data.sisaDetik !== null && r.data.sisaDetik !== undefined && kerjaView.hasil === h) {
+                    h.batasMs = Date.now() + r.data.sisaDetik * 1000;
+                }
+                return;
+            }
+            return gagalSimpanJawaban(h, r, nomor, lama);
+        })
+        .catch(() => gagalSimpanJawaban(h, { ok: false, status: 0, pesan: 'Koneksi ke server terputus.' }, nomor, lama));
+    return true;
+}
+
+async function gagalSimpanJawaban(h, r, nomor, lama) {
+    if (kerjaView.hasil !== h || h.status !== 'Sedang dikerjakan') {
+        return;
+    }
+    if (r.status === 403 || r.status === 409) {
+        // Waktu habis (sudah dinilai server) / pertemuan ditutup (dibekukan) → ambil keadaan terbaru dari server
+        const pc = await DelLearnApi.get(`/percobaan/${h.id}`);
+        if (pc.ok) {
+            kerjaView.hasil = hasilDariPercobaan(pc.data.percobaan, kerjaView.data.item.statusSaya);
+        }
+        await segarkanItemKerja();
+        if (kerjaView.hasil.status === 'Selesai') {
+            kerjaView.review = false;
+            renderHasilKerja();
+            tampilkanPesan('error', r.pesan);
+        } else {
+            tolakAksiKerja(r.pesan);
+        }
+        return;
+    }
+    h.jawaban[nomor] = lama;
+    if (!document.getElementById('kj-bagian-soal').hidden) {
+        renderSoalKerja();
+    }
+    tampilkanPesan('error', `Jawaban soal ${nomor + 1} belum tersimpan. ${r.pesan}`);
+}
+
+// Kirim & nilai di server (setelah semua jawaban yang mengantre tersimpan). Hasil true bila tampilan hasil ditampilkan.
+async function kirimKerjaServer() {
+    const h = kerjaView.hasil;
+    if (kerjaView.mengirim) {
+        return false;
+    }
+    kerjaView.mengirim = true;
+    try {
+        await kerjaView.simpan;
+        if (kerjaView.hasil !== h) {
+            return kerjaView.hasil.status === 'Selesai';
+        }
+        const r = await DelLearnApi.post(`/percobaan/${h.id}/selesai`, {});
+        if (!r.ok) {
+            const pc = await DelLearnApi.get(`/percobaan/${h.id}`);
+            if (pc.ok) {
+                kerjaView.hasil = hasilDariPercobaan(pc.data.percobaan, kerjaView.data.item.statusSaya);
+            }
+            await segarkanItemKerja();
+            tolakAksiKerja(`Jawaban belum terkirim. ${r.pesan}`);
+            return false;
+        }
+        kerjaView.hasil = hasilDariPercobaan(r.data.percobaan, kerjaView.data.item.statusSaya);
+        await segarkanItemKerja();
+        return true;
+    } finally {
+        kerjaView.mengirim = false;
+    }
 }
 
 function formatSisa(detik) {
@@ -12134,13 +13924,13 @@ function renderIntroKerja() {
     // Setiap jenis punya tujuan yang jelas bagi siswa
     const tujuan = { pretest: 'Pemahaman Awal', latihan: 'Latihan Pemahaman', kuis: 'Evaluasi Pembelajaran' }[jenis];
     setText('kj-jenis', formal ? `Simulasi ${JENIS_TO[it.jenis].nama} (${it.jenis}) · materi ${labelCakupanTO(data.kelasId, it.jenis)}`
-        : `${LABEL_JENIS_KERJA[jenis]}${pertemuan ? ` Pertemuan ${pertemuan.nomor}` : ''}${tujuan ? ` · ${tujuan}` : ''} · ${data.soal.length} Soal`);
+        : `${LABEL_JENIS_KERJA[jenis]}${pertemuan ? ` Pertemuan ${pertemuan.nomor}` : ''}${tujuan ? ` · ${tujuan}` : ''} · ${jumlahSoalKerja()} Soal`);
     setText('kj-judul', it.judul);
     const info = [
         ['Kelas', kelas ? escapeHtml(kelas.nama) : '–'],
         ...(pertemuan ? [['Pertemuan', `Pertemuan ${pertemuan.nomor} · ${escapeHtml(pertemuan.judul)}`]] : []),
         ...(formal ? [['Jadwal', `${formatTanggal(it.tanggal)}, ${escapeHtml(it.waktu)} WIB`]] : []),
-        ['Jumlah Soal', `${data.soal.length} soal`],
+        ['Jumlah Soal', `${jumlahSoalKerja()} soal`],
         ['Durasi', Number(data.durasi) ? `${data.durasi} menit (waktu berjalan sejak tombol Mulai ditekan)` : 'Tanpa batas waktu'],
         ['Kesempatan', BOLEH_DIULANG[jenis] ? 'Boleh diulang' : '1 kali'],
     ];
@@ -12201,6 +13991,10 @@ function tampilkanBagianKerja(nama) {
 
 function mulaiKerja() {
     const { jenis, data, preview } = kerjaView;
+    if (!preview && modeServer()) {
+        mulaiKerjaServer();
+        return;
+    }
     if (preview) {
         kerjaView.hasil = {
             id: 0, jenis, status: 'Sedang dikerjakan', mulaiMs: Date.now(), durasi: Number(data.durasi) || 0,
@@ -12250,6 +14044,9 @@ function simpanPilihan(nomor, pilihan) {
     if (kerjaView.preview) {
         h.jawaban[nomor] = pilihan;
         return true;
+    }
+    if (h.server) {
+        return simpanPilihanServer(nomor, pilihan);
     }
     const baru = simpanJawaban(h.id, nomor, pilihan);
     if (!baru) {
@@ -12362,10 +14159,19 @@ function pindahSoal(nomor) {
 }
 
 // Kirim jawaban. otomatis = waktu habis (tanpa konfirmasi)
-function kirimKerja(otomatis = false) {
+function kirimKerja(otomatis = false, pesanOtomatis = 'Waktu habis. Jawaban yang sudah diisi dikirim otomatis.') {
     const h = kerjaView.hasil;
     const kosong = h.jawaban.filter(j => !jawabanLengkap(j)).length;
-    const kirim = () => {
+    const kirim = async () => {
+        if (h.server) {
+            if (!(await kirimKerjaServer())) {
+                return;
+            }
+            kerjaView.review = false;
+            renderHasilKerja();
+            tampilkanPesan(otomatis ? 'error' : 'success', otomatis ? pesanOtomatis : `${LABEL_JENIS_KERJA[kerjaView.jenis]} selesai dikerjakan dan hasilnya tersimpan.`);
+            return;
+        }
         if (kerjaView.preview) {
             Object.assign(h, nilaiJawaban(h.soal, h.jawaban), { status: 'Selesai', selesai: waktuSekarang() });
         } else {
@@ -12381,7 +14187,7 @@ function kirimKerja(otomatis = false) {
         kerjaView.review = false;
         renderHasilKerja();
         if (otomatis) {
-            tampilkanPesan('error', 'Waktu habis. Jawaban yang sudah diisi dikirim otomatis.');
+            tampilkanPesan('error', pesanOtomatis);
         } else {
             tampilkanPesan('success', `${LABEL_JENIS_KERJA[kerjaView.jenis]} selesai dikerjakan${kerjaView.preview ? ' (pratinjau, tidak disimpan)' : ' dan hasilnya tersimpan'}.`);
         }
@@ -12457,8 +14263,23 @@ function renderHasilKerja() {
             ['Persentase', `${h.total ? Math.round((h.benar / h.total) * 100) : 0}%`],
             ...(waktu ? [['Waktu pengerjaan', waktu]] : []), ['Selesai', formatTanggalWaktu(h.selesai)],
             ...(BOLEH_DIULANG[jenis] && !preview ? [['Percobaan ke', h.percobaan], ['Nilai terbaik', h.skorTerbaik ?? h.skor]] : [])];
-    const lanjut = preview || !kerjaView.data || !kerjaView.data.pertemuanId ? '' : pesanLangkahBerikut(kerjaView.pesertaId, kerjaView.data.pertemuanId);
-    setText('kj-hasil-pesan', `${pesanHasilKerja(jenis, h)}${lanjut ? ` ${lanjut}` : ''}`);
+    const adaLangkah = !preview && kerjaView.data && kerjaView.data.pertemuanId;
+    if (adaLangkah && h.server) {
+        // Mode server: langkah berikutnya menurut alur yang dihitung server (diambil sekali per hasil)
+        const simpan = kerjaView.pesanLanjut && kerjaView.pesanLanjut.id === h.id ? kerjaView.pesanLanjut.teks : null;
+        setText('kj-hasil-pesan', `${pesanHasilKerja(jenis, h)}${simpan ? ` ${simpan}` : ''}`);
+        if (simpan === null) {
+            pesanLangkahBerikutServer(kerjaView.data.pertemuanId).then(teks => {
+                kerjaView.pesanLanjut = { id: h.id, teks };
+                if (kerjaView.hasil === h && teks) {
+                    setText('kj-hasil-pesan', `${pesanHasilKerja(jenis, h)} ${teks}`);
+                }
+            });
+        }
+    } else {
+        const lanjut = adaLangkah ? pesanLangkahBerikut(kerjaView.pesertaId, kerjaView.data.pertemuanId) : '';
+        setText('kj-hasil-pesan', `${pesanHasilKerja(jenis, h)}${lanjut ? ` ${lanjut}` : ''}`);
+    }
     document.getElementById('kj-hasil-rinci').innerHTML = rinci.map(([l, v]) => `<div><dt>${escapeHtml(l)}</dt><dd>${escapeHtml(String(v))}</dd></div>`).join('');
     const adaRincian = Array.isArray(h.soal) && Array.isArray(h.jawaban);
     document.getElementById('btn-pembahasan').hidden = !adaRincian;
@@ -12510,6 +14331,16 @@ function konfirmasiAksi({ judul, pesan, catatan = '', tombol = 'Lanjutkan', onCo
     bukaModal('modal-konfirmasi');
 }
 
+// Mode server (peserta): item yang dimuat muatEvaluasiPeserta → bentuk getItemPengerjaan (soal dikirim server saat mulai)
+function itemKerjaServer(jenis, id) {
+    const jenisEvaluasi = jenis === 'to' ? 'tryout' : jenis;
+    const e = [...getAllEvaluasi(), ...getAllKuis(), ...getAllTO()].find(x => x.id === Number(id) && x.jenisEvaluasi === jenisEvaluasi);
+    if (!e || e.jenisEvaluasi === 'aktivitas') {
+        return null;
+    }
+    return { jenis, item: e, soal: [], jumlahSoal: e.soalTersedia ?? 0, durasi: e.durasi, kelasId: e.kelasId, pertemuanId: jenis === 'to' ? null : e.pertemuanId };
+}
+
 function initKerjakanPage() {
     initModalUmum();
     const okKonfirmasi = document.getElementById('modal-konfirmasi-ok');
@@ -12533,7 +14364,8 @@ function initKerjakanPage() {
     // Pengajar & Admin hanya dapat melihat pratinjau (tidak tersimpan); Peserta mengerjakan sungguhan
     kerjaView.preview = user.role !== 'peserta';
     kerjaView.pesertaId = user.pesertaId;
-    const data = LABEL_JENIS_KERJA[jenis] ? getItemPengerjaan(jenis, params.get('id')) : null;
+    const data = !LABEL_JENIS_KERJA[jenis] ? null
+        : modeServer() && !kerjaView.preview ? itemKerjaServer(jenis, params.get('id')) : getItemPengerjaan(jenis, params.get('id'));
     // Peserta hanya melihat item yang sudah diterbitkan
     const terbit = data && (kerjaView.preview ||
         (JENIS_EVALUASI[jenis] ? data.item.status === 'Aktif' : jenis === 'kuis' ? data.item.status !== 'Draft' : data.item.status !== 'Draft'));
@@ -12548,13 +14380,19 @@ function initKerjakanPage() {
         return;
     }
     kerjaView.data = data;
-    kerjaView.hasil = kerjaView.preview ? null : getHasil(user.pesertaId, jenis, data.item.id);
+    kerjaView.hasil = kerjaView.preview ? null
+        : modeServer() ? (dataServer.percobaan ? hasilDariPercobaan(dataServer.percobaan, data.item.statusSaya) : null)
+            : getHasil(user.pesertaId, jenis, data.item.id);
+    kerjaView.simpan = Promise.resolve();
     document.title = `${data.item.judul} — DelLearn`;
     document.getElementById('kj-preview-banner').hidden = !kerjaView.preview;
 
     // Pengerjaan berbatas waktu yang waktunya habis saat halaman ditutup → langsung dikirim
     // (Pertemuan ditutup → pengerjaan dibekukan, tidak dikirim otomatis)
-    if (kerjaView.hasil && kerjaView.hasil.status === 'Sedang dikerjakan' && sisaWaktu(kerjaView.hasil) === 0 && !aksesKerja()) {
+    if (kerjaView.hasil && kerjaView.hasil.server && kerjaView.hasil.status === 'Sedang dikerjakan' && sisaWaktu(kerjaView.hasil) === 0 && !aksesKerja()) {
+        renderIntroKerja();
+        kirimKerja(true, 'Waktu pengerjaan sudah habis. Jawaban yang tersimpan telah dikirim otomatis.');
+    } else if (kerjaView.hasil && kerjaView.hasil.status === 'Sedang dikerjakan' && sisaWaktu(kerjaView.hasil) === 0 && !aksesKerja()) {
         kerjaView.hasil = selesaikanPengerjaan(kerjaView.hasil.id);
         renderHasilKerja();
         tampilkanPesan('error', 'Waktu pengerjaan sudah habis. Jawaban yang tersimpan telah dikirim otomatis.');
@@ -12677,7 +14515,7 @@ function initTOSayaPage() {
         ['Tanggal', tampil ? formatTanggal(to.tanggal) : 'Belum dijadwalkan'],
         ['Waktu Mulai', tampil ? `${escapeHtml(to.waktu)} WIB` : '–'],
         ['Durasi', tampil ? `${to.durasi} Menit` : '–'],
-        ['Jumlah Soal', tampil ? `${getSoalTO(to).length} Soal` : '–'],
+        ['Jumlah Soal', tampil ? `${jumlahSoalItem('to', to)} Soal` : '–'],
         ['Cakupan Materi', escapeHtml(labelCakupanTO(ctx.kelas.id, jenis))],
         ['Jadwal TO', tampil ? badgeTO(to.status) : '<span class="badge badge-muted badge-dot">Belum dijadwalkan</span>'],
     ].map(([l, v]) => `<div><dt>${escapeHtml(l)}</dt><dd>${v}</dd></div>`).join('');
@@ -12711,12 +14549,14 @@ function initNilaiSayaPage() {
     if (!siapkanHalamanPeserta(ctx)) {
         return;
     }
-    const nilai = getNilaiPeserta(ctx);
-    const data = bacaDataBelajar();
+    // Mode server: nilai efektif, jumlah hasil & riwayat dihitung server (GET /nilai-saya) — rumus tidak dihitung ulang di sini
+    const ns = modeServer() ? dataServer.nilaiSaya : null;
+    const nilai = ns ? ns.nilai : getNilaiPeserta(ctx);
+    const data = ns ? null : bacaDataBelajar();
     setText('peserta-subjudul', `${ctx.kelas.nama} · NIS ${ctx.peserta.nis}`);
     const komponen = [['tugas', 'Tugas'], ['kuis', 'Kuis'], ['pts', 'TO PTS'], ['pas', 'TO PAS']];
-    const milik = data.hasil.filter(h => h.pesertaId === ctx.peserta.id && h.kelasId === ctx.kelas.id);
-    const jumlahHasil = {
+    const milik = ns ? [] : data.hasil.filter(h => h.pesertaId === ctx.peserta.id && h.kelasId === ctx.kelas.id);
+    const jumlahHasil = ns ? ns.jumlahHasil : {
         tugas: milik.filter(h => h.jenis === 'tugas' && h.status === 'Dinilai').length,
         kuis: milik.filter(h => h.jenis === 'kuis' && h.status === 'Selesai').length,
         pts: milik.filter(h => h.jenisTO === 'PTS' && h.status === 'Selesai').length,
@@ -12736,7 +14576,7 @@ function initNilaiSayaPage() {
         setText(`ns-${key}-info`, `Bobot ${BOBOT_NILAI[key] * 100}% · ${sumber(key)}`);
     });
     const lengkap = nilai && nilai.lengkap;
-    setText('ns-akhir', lengkap ? formatNilai(hitungNilaiAkhir(nilai)) : '–');
+    setText('ns-akhir', lengkap ? formatNilai(ns ? ns.akhir : hitungNilaiAkhir(nilai)) : '–');
     setText('ns-akhir-info', lengkap ? 'Dihitung dari bobot komponen (20/20/30/30)' : nilai ? 'Belum lengkap: masih ada komponen tanpa nilai' : 'Belum dinilai');
     isiTabelPeserta('ns-body', nilai ? komponen.map(([key, label]) => `
         <tr>
@@ -12747,6 +14587,16 @@ function initNilaiSayaPage() {
         </tr>`) : [], 4, 'Nilai Anda belum tersedia. Nilai akan tampil setelah mengerjakan kuis, Try Out, atau tugas dinilai pengajar.');
 
     // Riwayat nilai yang membentuk komponen (kuis, TO, tugas)
+    if (ns) {
+        isiTabelPeserta('ns-riwayat-body', ns.riwayat.map(h => `
+        <tr>
+            <td class="cell-title">${escapeHtml(h.judul)}${h.jenis === 'tugas' && h.catatan ? `<p class="cell-meta">Catatan: ${escapeHtml(h.catatan)}</p>` : ''}</td>
+            <td>${h.jenis === 'to' ? `TO ${escapeHtml(h.jenisTO || '')}` : h.jenis === 'kuis' ? 'Kuis' : 'Tugas'}</td>
+            <td>${formatTanggalWaktu(h.waktu)}</td>
+            <td class="num"><strong>${h.nilai}</strong></td>
+        </tr>`), 4, 'Belum ada kuis, Try Out, atau tugas yang dinilai.');
+        return;
+    }
     const judul = h => {
         const sumberItem = { kuis: data.kuis, tugas: data.tugas, to: getAllTO() }[h.jenis];
         const item = sumberItem.find(x => x.id === h.itemId);
@@ -13034,11 +14884,16 @@ function bukaFormSoal(index = null) {
     document.getElementById('form-soal').elements.soalTeks.focus();
 }
 
-function simpanFormSoal(lagi = false) {
+async function simpanFormSoal(lagi = false) {
     const form = document.getElementById('form-soal');
     const { jenis, id, editIndex } = kelolaSoalView;
     const soal = bacaFormSoal(form);
-    const hasil = editIndex === null ? tambahSoalItem(jenis, id, soal) : ubahSoalItem(jenis, id, editIndex, soal);
+    // Mode server: tambah/ubah mengembalikan Promise; tombol simpan dikunci selama permintaan berjalan
+    const hasil = await kirimPerubahan(document.getElementById(lagi ? 'btn-simpan-soal-lagi' : 'btn-simpan-soal'),
+        () => (editIndex === null ? tambahSoalItem(jenis, id, soal) : ubahSoalItem(jenis, id, editIndex, soal)));
+    if (!hasil) {
+        return;
+    }
     if (!hasil.ok) {
         tampilkanAlertSoal(hasil.errors ? '' : hasil.pesan);
         if (hasil.errors) {
@@ -13077,8 +14932,8 @@ function hapusSoalKelola(index) {
         jenis: 'soal',
         nama: `${index + 1}. ${ringkasTeks(s.teks)}`,
         dampak: data.terbit ? `${data.label} ini sudah diterbitkan. Peserta yang mulai mengerjakan setelah ini tidak lagi mendapat soal ini.` : '',
-        onConfirm: () => {
-            const hasil = hapusSoalItem(jenis, id, index);
+        onConfirm: async () => {
+            const hasil = await hapusSoalItem(jenis, id, index);
             if (!hasil.ok) {
                 tampilkanPesan('error', hasil.pesan);
                 return;
@@ -13089,8 +14944,19 @@ function hapusSoalKelola(index) {
     });
 }
 
-function geserSoalKelola(index, arah) {
-    const hasil = geserSoalItem(kelolaSoalView.jenis, kelolaSoalView.id, index, arah);
+let geserSoalBerjalan = false;
+
+async function geserSoalKelola(index, arah) {
+    if (geserSoalBerjalan) {
+        return;   // mode server: tunggu urutan sebelumnya tersimpan (indeks berubah setelahnya)
+    }
+    geserSoalBerjalan = true;
+    let hasil;
+    try {
+        hasil = await geserSoalItem(kelolaSoalView.jenis, kelolaSoalView.id, index, arah);
+    } finally {
+        geserSoalBerjalan = false;
+    }
     if (!hasil.ok) {
         tampilkanPesan('error', hasil.pesan);
         return;
@@ -13352,7 +15218,7 @@ function jalurBreadcrumb(user) {
 
 // Render breadcrumb + tombol ← Kembali. Dipanggil setelah isi halaman siap (dan ulang bila jalur berubah, mis. "Hasil")
 function renderNavigasi(user, catat = true) {
-    if (!user || document.body.dataset.page === 'login') {
+    if (!user || ['login', 'ganti-password'].includes(document.body.dataset.page)) {
         return;
     }
     const jalur = jalurBreadcrumb(user);
@@ -13440,9 +15306,14 @@ function indeksAcak(n, benih) {
     return idx;
 }
 
-// Gambar kartu: emoji/teks atau data URL gambar unggahan (tidak pernah tautan gambar rusak)
+// Gambar unggahan kartu: data URL (lokal / baru dipilih) atau berkas server berizin (…/berkas/{id})
+function adalahGambarKartu(g) {
+    return /^data:image\//.test(g) || /\/berkas\/\d+(\?.*)?$/.test(String(g || ''));
+}
+
+// Gambar kartu: emoji/teks atau gambar unggahan (tidak pernah tautan gambar rusak)
 function gambarKartuHtml(g, alt) {
-    return /^data:image\//.test(g)
+    return adalahGambarKartu(g)
         ? `<img src="${escapeHtml(g)}" alt="${escapeHtml(alt)}" class="akt-gambar-img">`
         : `<span class="akt-gambar-emoji" aria-hidden="true">${escapeHtml(g)}</span>`;
 }
@@ -13681,6 +15552,185 @@ const AKT_RENDER = {
     },
 };
 
+// ---- Aktivitas Interaktif di server (Tahap 5, peserta) ----
+// Isi percobaan dari server TANPA kunci & sudah diacak server → bentuk konten lama, sehingga AKT_RENDER (tampilan & interaksi)
+// dipakai apa adanya. Penilaian & rincian benar/salah sepenuhnya dari server.
+function aktivitasDariPercobaan(item, pc) {
+    const a = pc.aktivitas || {};
+    const k = {};
+    switch (item.tipe) {
+        case 'matching': k.pasangan = (a.kiri || []).map((x, i) => ({ kiri: x.teks, kanan: ((a.kanan || [])[i] || {}).teks || '' })); break;
+        case 'drag_drop': k.kategori = (a.kategori || []).map(x => x.nama); k.item = (a.kartu || []).map(x => ({ teks: x.teks })); break;
+        case 'ordering': k.urutan = (a.langkah || []).map(x => x.teks); break;
+        case 'true_false': k.pernyataan = (a.pernyataan || []).map(x => ({ teks: x.teks, penjelasan: '' })); break;
+        case 'image_selection':
+            k.pertanyaan = a.pertanyaan || '';
+            k.pilihan = (a.kartu || []).map(x => ({ gambar: x.gambarUrl ? DelLearnApi.urlBerkas(x.gambarUrl) : x.gambar, label: x.label }));
+            break;
+        case 'sentence_builder': k.kalimat = (a.kalimat || []).map(x => ({ kata: x.kata })); break;
+        case 'find_error':
+            // pilihanKoreksi server sudah berisi koreksi benar + pengecoh (teracak) → ditampilkan sesuai urutan server
+            k.butir = (a.butir || []).map(x => ({ bagian: x.bagian.map(b => b.teks), koreksi: x.pilihanKoreksi[0] ?? '', pilihanKoreksi: x.pilihanKoreksi.slice(1), penjelasan: '' }));
+            break;
+        default: k.durasiDetik = pc.batasDetik;
+    }
+    const soal = item.tipe === 'challenge' ? (pc.soal || []).map(s => ({ teks: s.teks, opsi: s.opsi.map(o => o.teks) })) : null;
+    return { ...item, konten: k, ...(soal ? { soal } : {}), pc };
+}
+
+// Keadaan awal pengerjaan tanpa pengacakan ulang (urutan dari server)
+function awalAktivitasServer(e) {
+    const urut = n => [...Array(n).keys()];
+    const k = e.konten;
+    switch (e.tipe) {
+        case 'matching': return { pasang: k.pasangan.map(() => null), pilihKiri: null, urutKanan: urut(k.pasangan.length) };
+        case 'drag_drop': return { letak: k.item.map(() => null), pilih: null, urut: urut(k.item.length) };
+        case 'ordering': return { urut: urut(k.urutan.length) };
+        case 'image_selection': return { pilih: [], urut: urut(k.pilihan.length) };
+        case 'sentence_builder': return { kalimat: k.kalimat.map(x => ({ kata: x.kata, bank: urut(x.kata.length), susun: [] })) };
+        case 'find_error': return { butir: k.butir.map(b => ({ bagian: null, koreksi: '', opsi: b.pilihanKoreksi.length ? urut(b.pilihanKoreksi.length + 1) : [] })) };
+        default: return AKT_RENDER[e.tipe].awal(e, 0);   // true_false & challenge tidak diacak
+    }
+}
+
+// Jawaban untuk POST /percobaan/{id}/selesai (bentuk per tipe sesuai PengerjaanService)
+function jawabanAktivitasServer(e, s) {
+    const a = e.pc.aktivitas || {};
+    switch (e.tipe) {
+        case 'matching': return a.kiri.map((x, i) => ({ itemId: x.itemId, pasangan: s.pasang[i] === null ? null : a.kanan[s.pasang[i]].token }));
+        case 'drag_drop': return a.kartu.map((x, i) => ({ itemId: x.itemId, kategoriId: s.letak[i] === null ? null : a.kategori[s.letak[i]].id }));
+        case 'ordering': return s.urut.map(i => a.langkah[i].token);
+        case 'true_false': return a.pernyataan.map((x, i) => ({ itemId: x.itemId, benar: s.jawab[i] }));
+        case 'image_selection': return s.pilih.map(i => a.kartu[i].itemId);
+        case 'sentence_builder': return a.kalimat.map((x, n) => ({ itemId: x.itemId, kata: s.kalimat[n].susun.map(i => s.kalimat[n].kata[i]) }));
+        case 'find_error': return a.butir.map((x, n) => {
+            const b = s.butir[n];
+            return { itemId: x.itemId, bagianId: b.bagian === null ? null : x.bagian[b.bagian].id, koreksi: b.koreksi };
+        });
+        default: return (e.pc.soal || []).map((q, i) => ({ soalId: q.soalId, opsiId: s.jawab[i] === null ? null : q.opsi[s.jawab[i]].id }));
+    }
+}
+
+// Hasil penilaian server → { benar, total, skor, detail[] } sesuai posisi tampilan (dipakai AKT_RENDER.html)
+function cekDariPercobaan(e, pc, state) {
+    const a = e.pc.aktivitas || {};
+    const rincian = pc.rincian || [];
+    const per = id => Boolean((rincian.find(r => r.itemId === id) || {}).benar);
+    const n = pc.hasil || {};
+    let detail;
+    switch (e.tipe) {
+        case 'matching': detail = a.kiri.map(x => per(x.itemId)); break;
+        case 'drag_drop': case 'image_selection': detail = a.kartu.map(x => per(x.itemId)); break;
+        case 'ordering': detail = state.urut.map((_, pos) => rincian.some(r => r.jawaban === pos + 1 && r.benar)); break;
+        case 'true_false': detail = a.pernyataan.map(x => per(x.itemId)); break;
+        case 'sentence_builder': detail = a.kalimat.map(x => per(x.itemId)); break;
+        case 'find_error': detail = a.butir.map(x => per(x.itemId)); break;
+        default: detail = (pc.soal || []).map(q => Boolean(q.benar));
+    }
+    // Penjelasan pengajar baru dikirim server setelah jawaban dinilai
+    if (e.tipe === 'true_false') {
+        e.konten.pernyataan.forEach((p, i) => { p.penjelasan = (rincian.find(r => r.itemId === a.pernyataan[i].itemId) || {}).penjelasan || ''; });
+    }
+    if (e.tipe === 'find_error') {
+        e.konten.butir.forEach((b, i) => { b.penjelasan = (rincian.find(r => r.itemId === a.butir[i].itemId) || {}).penjelasan || ''; });
+    }
+    return { benar: n.benar ?? 0, total: n.total ?? detail.length, skor: n.skor ?? 0, detail };
+}
+
+// Ringkasan peserta (bentuk hasil lama untuk renderRingkasanAktivitas): status dari server + percobaan terakhir yang dikirim
+function ringkasAktivitasServer(item, pc) {
+    const s = item.statusSaya;
+    if (!s || !s.hasil) {
+        return null;
+    }
+    const n = (pc && pc.hasil) || {};
+    return {
+        status: 'Selesai', skor: s.skor, skorTerbaik: s.skorTerbaik, skorTerakhir: n.skor ?? null, percobaan: s.percobaan,
+        durasiTerakhir: n.durasiDetik ?? null, selesai: pc ? pc.selesai : null, benar: n.benar, total: n.total,
+        rincian: pc ? rekamDariPercobaan(pc).rincian : null,
+    };
+}
+
+// Hasil aktivitas peserta yang login (mode server: ringkasan dari server)
+function hasilAktivitasSaya() {
+    return modeServer() && !aktView.preview ? aktView.ringkas : getHasil(aktView.pesertaId, 'aktivitas', aktView.e.id);
+}
+
+async function segarkanAktivitasServer(pc) {
+    const h = await DelLearnApi.get(`/evaluasi/${aktView.item.id}`);
+    if (h.ok) {
+        aktView.item = petakanItemPeserta(h.data.evaluasi);
+    }
+    aktView.ringkas = ringkasAktivitasServer(aktView.item, pc);
+}
+
+async function mulaiPercobaanAktivitasServer() {
+    if (aktView.memulai) {
+        return;
+    }
+    aktView.memulai = true;
+    try {
+        const r = await DelLearnApi.post(`/evaluasi/${aktView.item.id}/mulai`);
+        if (!r.ok) {
+            aktView.e = aktView.item;
+            renderRingkasanAktivitas();
+            tampilkanPesan('error', r.pesan);
+            return;
+        }
+        aktView.e = aktivitasDariPercobaan(aktView.item, r.data.percobaan);
+    } finally {
+        aktView.memulai = false;
+    }
+    sembunyikanPesan();
+    aktView.cek = null;
+    aktView.solusi = false;
+    aktView.mulaiMs = Date.now();
+    aktView.reset = Promise.resolve();
+    aktView.state = awalAktivitasServer(aktView.e);
+    document.getElementById('akt-feedback').hidden = true;
+    tampilBagianAktivitas('main');
+    renderAktivitas();
+    document.getElementById('akt-area').querySelector('button, input')?.focus();
+}
+
+// Kirim jawaban → dinilai server → tanda benar/salah per butir dari rincian server
+async function periksaAktivitasServer(otomatis) {
+    const { e, state } = aktView;
+    if (aktView.mengirim) {
+        return;
+    }
+    aktView.mengirim = true;
+    clearInterval(aktView.timer);
+    const tombol = document.getElementById('btn-akt-periksa');
+    tombol.disabled = true;
+    let r;
+    try {
+        await aktView.reset;
+        r = await DelLearnApi.post(`/percobaan/${e.pc.id}/selesai`, { jawaban: jawabanAktivitasServer(e, state) });
+        if (r.ok) {
+            aktView.cek = cekDariPercobaan(e, r.data.percobaan, state);
+            await segarkanAktivitasServer(r.data.percobaan);
+        }
+    } finally {
+        aktView.mengirim = false;
+    }
+    if (!r.ok) {
+        if (r.status === 422 || /diubah pengajar/.test(r.pesan)) {
+            tombol.disabled = !AKT_RENDER[e.tipe].lengkap(state);
+            tampilkanPesan('error', `Hasil aktivitas tidak tersimpan. ${r.pesan}`);
+            return;
+        }
+        await segarkanAktivitasServer(dataServer.percobaan);
+        aktView.cek = null;
+        document.getElementById('akt-feedback').hidden = true;
+        renderRingkasanAktivitas();
+        tampilkanPesan('error', `Hasil aktivitas tidak tersimpan. ${r.pesan}`);
+        return;
+    }
+    dataServer.percobaan = r.data.percobaan;
+    tampilkanFeedbackAktivitas(otomatis);
+}
+
 function mulaiTimerTantangan() {
     clearInterval(aktView.timer);
     aktView.timer = setInterval(() => {
@@ -13731,6 +15781,10 @@ function periksaAktivitas(otomatis = false) {
     if (!otomatis && !r.lengkap(state)) {
         return;
     }
+    if (!aktView.preview && modeServer()) {
+        periksaAktivitasServer(otomatis);
+        return;
+    }
     clearInterval(aktView.timer);
     const jawaban = r.jawaban(state);
     if (!aktView.preview) {
@@ -13744,6 +15798,10 @@ function periksaAktivitas(otomatis = false) {
         aktView.percobaan = h.percobaan;
     }
     aktView.cek = nilaiAktivitas(e, jawaban);
+    tampilkanFeedbackAktivitas(otomatis);
+}
+
+function tampilkanFeedbackAktivitas(otomatis) {
     const { benar, total, skor } = aktView.cek;
     const fb = document.getElementById('akt-feedback');
     const semua = benar === total;
@@ -13776,6 +15834,10 @@ function tolakAksiAktivitas(awalan = '') {
 function mulaiPercobaanAktivitas() {
     if (aksesAktivitas()) {
         tolakAksiAktivitas();
+        return;
+    }
+    if (!aktView.preview && modeServer()) {
+        mulaiPercobaanAktivitasServer();
         return;
     }
     aktView.cek = null;
@@ -13847,7 +15909,8 @@ function rincianJawabanAktivitas(e, jawaban) {
 
 // Rincian jawaban percobaan terakhir sebuah aktivitas (dipakai peserta & halaman Pemantauan Pengajar/Admin)
 function rincianAktivitasHtml(e, h, labelJawaban = 'Jawabanmu') {
-    const rinci = rincianJawabanAktivitas(e, h.jawaban);
+    // Mode server: rincian sudah dihitung server dari butir yang dijawab (h.rincian)
+    const rinci = Array.isArray(h.rincian) ? h.rincian : rincianJawabanAktivitas(e, h.jawaban);
     return `<h3 class="materi-subjudul">Hasil percobaan terakhir · ${h.benar ?? 0} dari ${h.total ?? 0} benar (skor ${h.skorTerakhir ?? h.skor})</h3>${rinci
         ? `<ol class="akt-rincian">${rinci.map(r => `<li class="${r.benar ? 'is-benar' : 'is-salah'}"><span class="akt-rincian-label">${escapeHtml(r.label)}</span>
             <span>${escapeHtml(labelJawaban)}: <strong>${escapeHtml(r.jawab)}</strong> ${r.benar ? '<span class="badge badge-success">Benar</span>' : `<span class="badge badge-danger">Salah</span> <span class="cell-meta">Seharusnya: ${escapeHtml(r.kunci)}</span>`}</span></li>`).join('')}</ol>`
@@ -13856,7 +15919,7 @@ function rincianAktivitasHtml(e, h, labelJawaban = 'Jawabanmu') {
 
 // Ringkasan status peserta (dibuka kembali setelah aktivitas pernah dikerjakan)
 function renderRingkasanAktivitas() {
-    const h = getHasil(aktView.pesertaId, 'aktivitas', aktView.e.id);
+    const h = hasilAktivitasSaya();
     const tutup = aksesAktivitas();
     document.getElementById('btn-akt-mulai').hidden = Boolean(tutup);
     document.getElementById('btn-akt-coba-lagi').hidden = Boolean(tutup);
@@ -13886,6 +15949,15 @@ function renderRingkasanAktivitas() {
 }
 
 function lihatJawabanAktivitas() {
+    if (!aktView.preview && modeServer()) {
+        // Mode server: kunci hanya ada di rincian hasil yang dinilai server → ditampilkan sebagai daftar jawaban benar
+        aktView.solusi = true;
+        const fb = document.getElementById('akt-feedback');
+        fb.className = 'akt-feedback is-info';
+        fb.innerHTML = `<p class="akt-feedback-judul">💡 Ini jawaban yang benar</p><p>Pelajari jawabannya, lalu tekan "Coba Lagi" untuk mencoba sendiri.</p>${aktView.ringkas ? rincianAktivitasHtml(aktView.e, aktView.ringkas) : ''}`;
+        renderAktivitas();
+        return;
+    }
     aktView.solusi = true;
     AKT_RENDER[aktView.e.tipe].solusi(aktView.e, aktView.state);
     aktView.cek = nilaiAktivitas(aktView.e, AKT_RENDER[aktView.e.tipe].jawaban(aktView.state));
@@ -13902,7 +15974,7 @@ function renderStatusAktivitas() {
         el.innerHTML = '<span class="badge badge-info">Mode Pratinjau</span>';
         return;
     }
-    const h = getHasil(aktView.pesertaId, 'aktivitas', aktView.e.id);
+    const h = hasilAktivitasSaya();
     el.innerHTML = h ? `<span class="badge badge-success badge-dot">✓ Sudah Dikerjakan</span><span class="cell-meta">Terbaik ${h.skorTerbaik ?? h.skor} · ${h.percobaan}× percobaan</span>` : badgeStatusPeserta('Belum dikerjakan');
 }
 
@@ -13944,6 +16016,12 @@ function initAktivitasPage() {
         }
     });
     aktView.e = e;
+    // Mode server (peserta): item tanpa isi/kunci; isi dikirim server saat percobaan dimulai
+    const serverPeserta = !aktView.preview && modeServer();
+    if (serverPeserta) {
+        aktView.item = e;
+        aktView.ringkas = ringkasAktivitasServer(e, dataServer.percobaan);
+    }
     const info = TIPE_AKTIVITAS[e.tipe];
     const p = e.pertemuanId ? getPertemuanById(e.pertemuanId) : null;
     document.title = `${info.judul} ${e.judul} — DelLearn`;
@@ -13953,7 +16031,7 @@ function initAktivitasPage() {
     setText('akt-tipe-judul', info.judul);
     setText('akt-judul', e.judul);
     setText('akt-instruksi', e.instruksi || info.instruksi);
-    const h = aktView.preview ? null : getHasil(aktView.pesertaId, 'aktivitas', e.id);
+    const h = aktView.preview ? null : hasilAktivitasSaya();
     aktView.percobaan = h ? h.percobaan || 0 : 0;
     renderStatusAktivitas();
 
@@ -13962,7 +16040,8 @@ function initAktivitasPage() {
     const posisi = daftar.findIndex(x => x.id === e.id);
     const hasilList = aktView.preview ? [] : getAllHasil();
     document.getElementById('akt-langkah').innerHTML = daftar.length > 1 ? daftar.map((x, i) => {
-        const selesai = hasilList.some(r => r.pesertaId === aktView.pesertaId && r.jenis === 'aktivitas' && r.itemId === x.id && r.status === 'Selesai');
+        const selesai = serverPeserta ? Boolean(x.statusSaya && x.statusSaya.status === 'Selesai')
+            : hasilList.some(r => r.pesertaId === aktView.pesertaId && r.jenis === 'aktivitas' && r.itemId === x.id && r.status === 'Selesai');
         return `<a class="akt-langkah-item${x.id === e.id ? ' is-aktif' : ''}${selesai ? ' is-selesai' : ''}" href="aktivitas.html?id=${x.id}"${x.id === e.id ? ' aria-current="step"' : ''}>
             <span aria-hidden="true">${selesai ? '✓' : TIPE_AKTIVITAS[x.tipe].ikon}</span>${i + 1}. ${escapeHtml(TIPE_AKTIVITAS[x.tipe].judul)}</a>`;
     }).join('') : '';
@@ -13978,8 +16057,10 @@ function initAktivitasPage() {
         a.innerHTML = teksLanjut;
     });
 
-    aktView.state = AKT_RENDER[e.tipe].awal(e, e.id * 31 + (aktView.percobaan + 1) * 17);
-    renderAktivitas();
+    if (!serverPeserta) {
+        aktView.state = AKT_RENDER[e.tipe].awal(e, e.id * 31 + (aktView.percobaan + 1) * 17);
+        renderAktivitas();
+    }
     // Sudah pernah dikerjakan → ringkasan (tidak langsung membuka soal); belum → tombol Mulai Aktivitas
     setText('akt-mulai-teks', aktView.preview ? 'Pratinjau: tekan Mulai Aktivitas untuk melihat aktivitas seperti peserta.'
         : 'Siap? Baca instruksinya, lalu tekan Mulai Aktivitas untuk mulai mengerjakan.');
@@ -13998,10 +16079,18 @@ function initAktivitasPage() {
     const area = document.getElementById('akt-area');
     area.addEventListener('click', event => {
         const el = event.target.closest('button, [data-zona]');
-        if (!el || el.disabled || aktView.cek) {
+        if (!el || el.disabled || aktView.cek || aktView.mengirim) {
             return;
         }
-        AKT_RENDER[e.tipe].klik(aktView.state, el);
+        if (serverPeserta && aktView.e.tipe === 'challenge' && el.dataset.mulai && !aktView.state.mulai) {
+            // Waktu tantangan dihitung server sejak tombol Mulai Tantangan: percobaan berjalan dimulai ulang (POST …/mulai)
+            aktView.reset = DelLearnApi.post(`/evaluasi/${aktView.item.id}/mulai`).then(r => {
+                if (!r.ok) {
+                    tampilkanPesan('error', r.pesan);
+                }
+            });
+        }
+        AKT_RENDER[aktView.e.tipe].klik(aktView.state, el);
         if (!aktView.state.fokus && el.dataset) {
             // Pertahankan fokus keyboard pada kartu yang sama setelah render ulang
             const kunci = ['kiri', 'kanan', 'item', 'tf', 'gambar', 'bagian', 'ambil', 'butir', 'mulai'].find(k => el.dataset[k] !== undefined);
@@ -14165,7 +16254,7 @@ function editorAktivitasHtml(tipe, data) {
             return `${hint('Tulis pertanyaan, lalu 3–8 kartu. Gambar boleh emoji (mis. 🐄) atau unggah gambar (JPG/PNG, maks. 200 KB). Centang kartu yang benar.')}
                 <div class="akt-editor-baris" data-list="umum">${inputAkt('pertanyaan', k.pertanyaan, 'Pertanyaan, mis. Manakah yang termasuk hewan herbivora?')}</div>
                 ${k.pilihan.map((p, i) => {
-                    const unggah = /^data:image\//.test(p.gambar);
+                    const unggah = adalahGambarKartu(p.gambar);
                     return `<div class="akt-editor-baris" data-list="pilihan" data-i="${i}"><span class="akt-nomor">${i + 1}</span>
                         <span class="akt-editor-gambar">${unggah ? `<img src="${escapeHtml(p.gambar)}" alt="Gambar kartu ${i + 1}">` : ''}
                             <input type="text" class="form-control akt-editor-emoji" data-f="emoji" value="${unggah ? '' : escapeHtml(p.gambar)}" maxlength="8" aria-label="Emoji kartu ${i + 1}" placeholder="🐄"${unggah ? ' hidden' : ''}>
@@ -14198,7 +16287,7 @@ function editorAktivitasHtml(tipe, data) {
             return `${hint('Tantangan kilat: 3–10 soal pilihan ganda (A–D) dengan batas waktu 30–300 detik.')}
                 <div class="akt-editor-baris" data-list="umum"><label class="form-label form-label-sm" for="akt-durasi-detik">Waktu (detik)</label>
                     <input type="number" class="form-control akt-editor-angka" id="akt-durasi-detik" data-f="durasiDetik" min="30" max="300" value="${escapeHtml(k.durasiDetik ?? 60)}"></div>
-                ${soal.map((s, i) => `<div class="akt-editor-blok" data-list="soal" data-i="${i}">
+                ${soal.map((s, i) => `<div class="akt-editor-blok" data-list="soal" data-i="${i}"${Number.isInteger(s.id) ? ` data-soal-id="${s.id}"` : ''}>
                     <div class="akt-editor-baris"><span class="akt-nomor">${i + 1}</span>${inputAkt('teks', s.teks, `Pertanyaan ${i + 1}`)}${tombolBarisHtml('soal', i, soal.length, 3)}</div>
                     <div class="akt-editor-opsi">${[0, 1, 2, 3].map(o => `<input type="text" class="form-control" data-f="opsi" data-o="${o}" value="${escapeHtml((s.opsi || [])[o] || '')}" aria-label="Pilihan ${hurufOpsi(o)} soal ${i + 1}" placeholder="Pilihan ${hurufOpsi(o)}">`).join('')}</div>
                     <select class="form-control akt-editor-select" data-f="kunci" aria-label="Jawaban benar soal ${i + 1}">${[0, 1, 2, 3].map(o => `<option value="${o}"${Number(s.kunci) === o ? ' selected' : ''}>Jawaban benar: ${hurufOpsi(o)}</option>`).join('')}</select></div>`).join('')}
@@ -14242,8 +16331,10 @@ function bacaEditorAktivitas() {
         };
         default: return {
             konten: { durasiDetik: umum ? Number(nilai(umum, 'durasiDetik')) : 60 },
+            // ID soal server ikut dibawa (soal tidak berubah dipakai ulang; berubah → diubah/versi baru di server)
             soal: baris('soal').map(b => ({
                 tipe: 'pg', teks: nilai(b, 'teks'), opsi: [...b.querySelectorAll('[data-f="opsi"]')].map(x => x.value), kunci: Number(nilai(b, 'kunci')), pembahasan: '',
+                ...(b.dataset.soalId ? { id: Number(b.dataset.soalId) } : {}),
             })),
         };
     }
@@ -14457,6 +16548,110 @@ function geserUrutanAktivitas(id, arah) {
     return true;
 }
 
+// Mode server: PUT /evaluasi/{id}/urutan { arah } → muat ulang daftar (urutan sama dengan yang dilihat peserta)
+async function geserUrutanAktivitasServer(button, id, arah) {
+    const aksi = button.dataset.action;
+    const hasil = await kirimPerubahan(button, () => DelLearnApi.put(`/evaluasi/${id}/urutan`, { arah }));
+    if (!hasil) {
+        return;
+    }
+    if (!hasil.ok) {
+        tampilkanPesan('error', hasil.status === 409
+            ? `Aktivitas ini sudah berada di urutan ${arah < 0 ? 'pertama' : 'terakhir'} pada pertemuannya.`
+            : (hasil.errors && hasil.errors.arah) || hasil.pesan);
+        return;
+    }
+    const muat = await muatUlangServer('evaluasiHalaman');
+    renderEvaluasiTable();
+    if (!muat.ok) {
+        tampilkanPesan('error', muat.pesan);
+        return;
+    }
+    tampilkanPesan('success', 'Urutan aktivitas diperbarui (peserta melihat urutan yang sama).');
+    document.querySelector(`#ev-table-body [data-action="${aksi}"][data-id="${id}"]`)?.focus();
+}
+
+// data URL → Blob (gambar kartu yang baru dipilih diunggah saat aktivitas disimpan)
+async function dataUrlKeBlob(dataUrl) {
+    return (await fetch(dataUrl)).blob();
+}
+
+// Konten aktivitas untuk server: kartu Pilih Gambar → gambarId (unggahan) atau gambar (emoji).
+// Gambar baru (data URL) diunggah dulu ke POST /berkas (tujuan aktivitas_gambar, maks. 200 KB).
+// Hasil { ok, konten } atau { ok: false, pesan }
+async function kontenAktivitasServer(tipe, konten) {
+    if (tipe !== 'image_selection') {
+        return { ok: true, konten };
+    }
+    const pilihan = [];
+    for (const [i, p] of (konten.pilihan || []).entries()) {
+        const g = String(p.gambar || '').trim();
+        const lama = g.match(/\/berkas\/(\d+)(?:\?.*)?$/);
+        if (lama) {
+            pilihan.push({ gambarId: Number(lama[1]), label: p.label, benar: p.benar });
+        } else if (/^data:image\//.test(g)) {
+            const blob = await dataUrlKeBlob(g);
+            const up = await unggahBerkas(new File([blob], `kartu-${i + 1}.${(blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: blob.type }), 'aktivitas_gambar');
+            if (!up.ok) {
+                return { ok: false, pesan: `Kartu ${i + 1}: ${(up.errors && up.errors.file) || up.pesan}` };
+            }
+            pilihan.push({ gambarId: up.data.berkas.id, label: p.label, benar: p.benar });
+        } else {
+            pilihan.push({ gambar: g, gambarId: null, label: p.label, benar: p.benar });
+        }
+    }
+    return { ok: true, konten: { ...konten, pilihan } };
+}
+
+// Mode server: POST /evaluasi (baru) atau PUT /evaluasi/{id}. Pretest/Latihan: soal dikelola lewat Kelola Soal
+// (tidak dikirim → soal tersimpan tetap). Aktivitas: tipe + konten (+ soal tantangan beserta ID-nya).
+async function simpanEvaluasiServerForm(form, data) {
+    const jenis = evaluasiView.jenis;
+    const editId = evaluasiView.editId;
+    const body = {
+        jenis,
+        kelasId: Number(data.kelasId) || null,
+        pertemuanId: Number(data.pertemuanId) || null,
+        judul: data.judul,
+        status: data.status,
+        instruksi: data.instruksi,
+        durasi: jenis === 'aktivitas' ? 0 : (String(data.durasi ?? '').trim() === '' ? 0 : data.durasi),
+    };
+    if (jenis === 'latihan') {
+        body.target = data.target;
+    }
+    const tombol = form.querySelector('button[type="submit"]');
+    const hasil = await kirimPerubahan(tombol, async () => {
+        if (jenis === 'aktivitas') {
+            const k = await kontenAktivitasServer(data.tipe, data.konten);
+            if (!k.ok) {
+                return { ok: false, status: 422, pesan: k.pesan, errors: { konten: k.pesan } };
+            }
+            body.tipe = data.tipe;
+            body.konten = k.konten;
+            if (data.tipe === 'challenge') {
+                body.soal = (data.soal || []).map(soalDenganId);
+            }
+        } else if (editId === null) {
+            body.soal = [];
+        }
+        return editId === null ? DelLearnApi.post('/evaluasi', body) : DelLearnApi.put(`/evaluasi/${editId}`, body);
+    });
+    if (!hasil) {
+        return null;
+    }
+    if (!hasil.ok) {
+        const e = hasil.errors || {};
+        tampilkanGalatServer(form, EVALUASI_FORM_FIELDS, hasil);
+        tampilkanErrorKhususEvaluasi(form, e);
+        const label = JENIS_EVALUASI[jenis].label;
+        tampilkanPesan('error', e.soal ? `${label} belum tersimpan: ${e.soal}${jenis === 'aktivitas' ? '' : ' Perbaiki lewat Kelola Soal.'}`
+            : `${label} belum tersimpan. ${e.konten || (Object.keys(e).length ? 'Periksa kolom yang ditandai merah.' : hasil.pesan)}`);
+        return null;
+    }
+    return hasil.data.evaluasi;
+}
+
 function renderOpsiKelasEvaluasi() {
     const kelasList = getAllKelas();
     const filter = document.getElementById('ev-filter-kelas');
@@ -14547,7 +16742,7 @@ function tutupFormEvaluasi() {
     evaluasiView.editId = null;
 }
 
-function simpanFormEvaluasi(event) {
+async function simpanFormEvaluasi(event) {
     event.preventDefault();
     const form = event.target;
     const data = readEvaluasiForm(form);
@@ -14564,6 +16759,33 @@ function simpanFormEvaluasi(event) {
     }
     if (errors.soal) {
         tampilkanPesan('error', `${label} belum tersimpan: ${errors.soal} Perbaiki lewat Kelola Soal.`);
+        return;
+    }
+    if (modeServer()) {
+        const editId = evaluasiView.editId;
+        const hasil = await simpanEvaluasiServerForm(form, data);
+        if (!hasil) {
+            return;
+        }
+        if (editId === null && evaluasiView.jenis !== 'aktivitas') {
+            // Pretest/Latihan baru: langsung ke Kelola Soal (sama dengan mode lokal)
+            window.location.href = `kelola-soal.html?jenis=${hasil.jenis}&id=${hasil.id}&baru=1`;
+            return;
+        }
+        const muat = await muatUlangServer('evaluasiHalaman');
+        if (editId === null) {
+            resetFilterEvaluasi(false);
+        }
+        tutupFormEvaluasi();
+        renderEvaluasiTable();
+        if (!muat.ok) {
+            tampilkanPesan('error', muat.pesan);
+        } else if (editId !== null) {
+            tampilkanPesan('success', `Perubahan "${hasil.judul}" berhasil disimpan.`);
+        } else {
+            tampilkanPesan('success', `Aktivitas "${hasil.judul}" (${TIPE_AKTIVITAS[hasil.tipe].label}) berhasil ditambahkan${hasil.status === 'Aktif' ? ' dan langsung terlihat peserta' : ' sebagai Draft'}. Gunakan tombol ▶ untuk preview.`);
+        }
+        document.getElementById('page-alert').scrollIntoView({ block: 'nearest' });
         return;
     }
     if (evaluasiView.editId !== null) {
@@ -14634,9 +16856,26 @@ function hapusEvaluasi(id) {
         judul: `Hapus ${JENIS_EVALUASI[e.jenis].label}?`,
         jenis: JENIS_EVALUASI[e.jenis].label.toLowerCase(),
         nama: e.judul,
+        // Server: hapus lunak — hasil pengerjaan peserta tetap tersimpan sebagai riwayat nilai
         dampak: [kelas ? `Kelas ${kelas.nama}, ${e.soal.length} soal.` : '',
-            kerja.selesai + kerja.sedang ? `${kerja.selesai + kerja.sedang} hasil pengerjaan peserta ikut dihapus.` : ''].filter(Boolean).join(' '),
-        onConfirm: () => {
+            kerja.selesai + kerja.sedang
+                ? (modeServer() ? `${kerja.selesai + kerja.sedang} hasil pengerjaan peserta tetap tersimpan sebagai riwayat nilai.` : `${kerja.selesai + kerja.sedang} hasil pengerjaan peserta ikut dihapus.`)
+                : ''].filter(Boolean).join(' '),
+        onConfirm: async () => {
+            if (modeServer()) {
+                const hasil = await DelLearnApi.del(`/evaluasi/${e.id}`);
+                if (!hasil.ok) {
+                    tampilkanPesan('error', hasil.pesan);
+                    return;
+                }
+                const muat = await muatUlangServer('evaluasiHalaman');
+                if (evaluasiView.editId === e.id) {
+                    tutupFormEvaluasi();
+                }
+                renderEvaluasiTable();
+                tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok ? `"${e.judul}" berhasil dihapus.` : muat.pesan);
+                return;
+            }
             deleteEvaluasi(e.id);
             if (evaluasiView.editId === e.id) {
                 tutupFormEvaluasi();
@@ -14740,6 +16979,10 @@ function initEvaluasiPage() {
             hapusEvaluasi(id);
         } else if (button.dataset.action === 'naik' || button.dataset.action === 'turun') {
             const arah = button.dataset.action === 'naik' ? -1 : 1;
+            if (modeServer()) {
+                geserUrutanAktivitasServer(button, id, arah);
+                return;
+            }
             if (geserUrutanAktivitas(id, arah)) {
                 renderEvaluasiTable();
                 tampilkanPesan('success', `Urutan aktivitas diperbarui (peserta melihat urutan yang sama).`);
@@ -14780,6 +17023,10 @@ function tautanLampiran(file, teksKosong = '–') {
         return escapeHtml(teksKosong);
     }
     const info = `${escapeHtml(file.nama)} <span class="cell-muted">(${formatUkuran(file.ukuran)})</span>`;
+    if (file.url) {
+        // Berkas server: diunduh lewat GET /berkas/{id}?unduh=1 (hak akses diperiksa server)
+        return `<a class="text-primary lampiran-link" href="${escapeHtml(`${DelLearnApi.urlBerkas(file.url)}?unduh=1`)}" download="${escapeHtml(file.nama)}">${iconHtml('download')}${info}</a>`;
+    }
     if (file.data) {
         return `<a class="text-primary lampiran-link" href="${escapeHtml(file.data)}" download="${escapeHtml(file.nama)}">${iconHtml('download')}${info}</a>`;
     }
@@ -14808,14 +17055,14 @@ function tampilkanFileTugas(wadah, file, { judul = '' } = {}) {
         return Promise.resolve('');
     }
     const info = `${escapeHtml(file.nama)} · ${formatUkuran(file.ukuran)}`;
-    if (!file.data && !file.fileId) {
+    if (!file.data && !file.fileId && !file.url && !file.berkas) {
         wadah.innerHTML = `<p class="cell-meta">${info} — hanya nama file yang tercatat</p>`;
         return Promise.resolve('nama');
     }
     wadah.innerHTML = `<p class="cell-muted">Memuat ${escapeHtml(file.nama)}…</p>`;
     return ambilFileBrowser(file).catch(() => null).then(async blob => {
         if (!blob) {
-            wadah.innerHTML = `<p class="alert alert-error" role="alert">${iconHtml('info', '')}<span>File ${escapeHtml(file.nama)} tidak ditemukan di penyimpanan browser ini.</span></p>`;
+            wadah.innerHTML = `<p class="alert alert-error" role="alert">${iconHtml('info', '')}<span>File ${escapeHtml(file.nama)} ${file.url ? 'tidak dapat dimuat dari server.' : 'tidak ditemukan di penyimpanan browser ini.'}</span></p>`;
             return 'hilang';
         }
         const url = URL.createObjectURL(blob);
@@ -14962,9 +17209,36 @@ function bukaPenilaian(hasilId, pesertaId = null) {
     }
 }
 
+async function simpanPenilaianServer(form) {
+    const kirim = await kirimPerubahan(form.querySelector('button[type="submit"]'), () => DelLearnApi.put(`/pengumpulan/${pengumpulanView.hasilId}/nilai`,
+        { nilai: form.elements.nilai.value, catatan: form.elements.catatan.value }));
+    if (!kirim) {
+        return;
+    }
+    if (!kirim.ok) {
+        if (!tampilkanGalatServer(form, ['nilai', 'catatan'], kirim)) {
+            tutupModal();
+            tampilkanPesan('error', kirim.pesan);
+        }
+        return;
+    }
+    const pc = kirim.data.pengumpulan;
+    const b = dataServer.pengumpulan.baris.find(x => x.peserta.id === pc.pesertaId);
+    const muat = await muatUlangServer('pengumpulan');
+    tutupModal();
+    renderPengumpulanTugas();
+    tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok
+        ? `Penilaian tersimpan: nilai ${pc.nilai} untuk ${b ? b.peserta.nama : 'peserta'} (sudah terlihat di Tugas & Nilai Saya peserta).`
+        : muat.pesan);
+}
+
 function simpanPenilaian(event) {
     event.preventDefault();
     const form = event.target;
+    if (modeServer()) {
+        simpanPenilaianServer(form);
+        return;
+    }
     const hasil = nilaiTugas(pengumpulanView.hasilId, form.elements.nilai.value, form.elements.catatan.value);
     if (!hasil.ok) {
         if (hasil.errors && Object.keys(hasil.errors).length) {
@@ -15287,12 +17561,75 @@ function isiDetailPengerjaan(data, b) {
     return { info, isi };
 }
 
-function bukaDetailPengerjaan(pesertaId) {
+// Percobaan server (GET /percobaan/{id}, staf: kunci & pembahasan terbuka) → bentuk rekam lama:
+// soal [{tipe, teks, opsi, kunci, kiri?, pembahasan}] + jawaban (indeks) untuk reviewSoalHtml;
+// aktivitas berbutir → rincian [{label, jawab, kunci, benar}] untuk rincianAktivitasHtml.
+function rekamDariPercobaan(pc) {
+    if (Array.isArray(pc.rincian)) {
+        const ya = v => (v === true ? 'Benar' : v === false ? 'Salah' : '–');
+        const teks = v => (v === null || v === undefined || v === '' ? '–' : String(v));
+        const rincian = pc.rincian.map((r, i) => {
+            switch (pc.tipe) {
+                case 'matching': return { label: r.kiri, jawab: teks(r.jawaban), kunci: r.kunci };
+                case 'drag_drop': return { label: r.teks, jawab: teks(r.jawaban), kunci: teks(r.kunci) };
+                case 'ordering': return { label: r.teks, jawab: r.jawaban ? `Urutan ${r.jawaban}` : '–', kunci: `Urutan ${r.kunci}` };
+                case 'true_false': return { label: r.teks, jawab: ya(r.jawaban), kunci: ya(r.kunci) };
+                case 'image_selection': return { label: r.label, jawab: r.jawaban ? 'Dipilih' : 'Tidak dipilih', kunci: r.kunci ? 'Dipilih' : 'Tidak dipilih' };
+                case 'sentence_builder': return { label: `Kalimat ${i + 1}`, jawab: teks(r.jawaban), kunci: r.kunci };
+                default: return {
+                    label: (r.bagian || []).join(' '),
+                    jawab: r.jawabanBagian !== null && r.jawabanBagian !== undefined ? `${r.bagian[r.jawabanBagian]} → ${teks(r.jawabanKoreksi)}` : '–',
+                    kunci: `${(r.bagian || [])[r.kunciBagian]} → ${r.kunciKoreksi}`,
+                };
+            }
+        }).map((x, i) => ({ ...x, benar: Boolean(pc.rincian[i].benar) }));
+        return { rincian };
+    }
+    const soal = [];
+    const jawaban = [];
+    (pc.soal || []).forEach(s => {
+        if (s.tipe === 'jodoh') {
+            const opsi = s.kanan.map(k => k.teks);
+            const posisi = tok => s.kanan.findIndex(k => k.token === tok);
+            const kunciPer = Object.fromEntries((s.kunci || []).map(k => [k.kiriId, posisi(k.pilihan)]));
+            const jawabPer = Object.fromEntries((s.jawaban || []).map(k => [k.kiriId, k.pilihan === null ? null : posisi(k.pilihan)]));
+            soal.push({ tipe: 'jodoh', teks: s.teks, kiri: s.kiri.map(k => k.teks), opsi, kunci: s.kiri.map(k => kunciPer[k.id] ?? -1), pembahasan: s.pembahasan || '' });
+            jawaban.push(s.kiri.map(k => (jawabPer[k.id] === undefined || jawabPer[k.id] < 0 ? null : jawabPer[k.id])));
+        } else {
+            const idx = id => s.opsi.findIndex(o => o.id === id);
+            soal.push({ tipe: s.tipe, teks: s.teks, opsi: s.opsi.map(o => o.teks), kunci: idx(s.kunci), pembahasan: s.pembahasan || '' });
+            jawaban.push(s.jawaban === null ? null : idx(s.jawaban));
+        }
+    });
+    if (pc.jenisEvaluasi === 'aktivitas') {
+        // Tantangan kilat: rincian per soal sesuai susunan soal saat peserta mengerjakan
+        return {
+            rincian: soal.map((q, i) => ({
+                label: q.teks,
+                jawab: jawaban[i] === null || jawaban[i] < 0 ? 'Tidak dijawab' : q.opsi[jawaban[i]],
+                kunci: q.opsi[q.kunci],
+                benar: jawaban[i] !== null && jawaban[i] === q.kunci,
+            })),
+        };
+    }
+    return { soal, jawaban };
+}
+
+async function bukaDetailPengerjaan(pesertaId) {
     const data = getPemantauan(pantauView.jenis, pantauView.id);
-    const b = data ? data.baris.find(x => x.peserta.id === Number(pesertaId)) : null;
+    let b = data ? data.baris.find(x => x.peserta.id === Number(pesertaId)) : null;
     if (!b) {
         tampilkanPesan('error', 'Data peserta tidak ditemukan atau Anda tidak memiliki akses.');
         return;
+    }
+    // Mode server: jawaban & kunci percobaan terakhir diambil saat detail dibuka (bukan untuk semua peserta sekaligus)
+    if (modeServer() && b.rekam && b.rekam.percobaanId) {
+        const hasil = await DelLearnApi.get(`/percobaan/${b.rekam.percobaanId}`);
+        if (!hasil.ok) {
+            tampilkanPesan('error', hasil.pesan);
+            return;
+        }
+        b = { ...b, rekam: { ...b.rekam, ...rekamDariPercobaan(hasil.data.percobaan) } };
     }
     pantauView.pesertaId = b.peserta.id;
     const { info, isi } = isiDetailPengerjaan(data, b);
@@ -15319,7 +17656,7 @@ function bukaDetailPengerjaan(pesertaId) {
     bukaModal('modal-pengerjaan');
 }
 
-function simpanNilaiPemantauan(event) {
+async function simpanNilaiPemantauan(event) {
     event.preventDefault();
     const form = event.target;
     const data = getPemantauan(pantauView.jenis, pantauView.id);
@@ -15327,6 +17664,26 @@ function simpanNilaiPemantauan(event) {
     if (!b || !b.rekam) {
         tutupModal();
         tampilkanPesan('error', 'Pengumpulan tugas tidak ditemukan.');
+        return;
+    }
+    if (modeServer()) {
+        const kirim = await kirimPerubahan(form.querySelector('button[type="submit"]'),
+            () => DelLearnApi.put(`/pengumpulan/${b.rekam.id}/nilai`, { nilai: form.elements.nilai.value, catatan: form.elements.catatan.value }));
+        if (!kirim) {
+            return;
+        }
+        if (!kirim.ok) {
+            if (!tampilkanGalatServer(form, ['nilai', 'catatan'], kirim)) {
+                tutupModal();
+                tampilkanPesan('error', kirim.pesan);
+            }
+            return;
+        }
+        const muat = await muatUlangServer('pemantauan');
+        tutupModal();
+        renderPemantauan();
+        tampilkanPesan(muat.ok ? 'success' : 'error', muat.ok
+            ? `Penilaian tersimpan: nilai ${kirim.data.pengumpulan.nilai} untuk ${b.peserta.nama} (terlihat di Tugas & Nilai Saya peserta).` : muat.pesan);
         return;
     }
     const hasil = nilaiTugas(b.rekam.id, form.elements.nilai.value, form.elements.catatan.value);
@@ -15405,6 +17762,7 @@ const PAGE_INIT = {
     'detail-kelas': initDetailKelasPage,
     'rekap-nilai': initRekapNilaiPage,
     'login': initLoginPage,
+    'ganti-password': initGantiPasswordPage,
     'dashboard-pengajar': initDashboardPengajarPage,
     'dashboard-peserta': initDashboardPesertaPage,
     'kelas-saya': initKelasSayaPage,
@@ -15428,16 +17786,41 @@ const PAGE_INIT = {
 
 // Hanya dijalankan di browser (file ini juga diuji di Node tanpa document)
 if (typeof document !== 'undefined') {
-    document.addEventListener('DOMContentLoaded', () => {
-        // Data lama di browser diperbarui ke skema terbaru (sekali saja, tanpa menghapus data)
-        migrasiData();
+    document.addEventListener('DOMContentLoaded', async () => {
+        // M8: data lama di localStorage/IndexedDB TIDAK lagi diubah otomatis (migrasiData() hanya dipakai alat
+        // ekspor migrasi pada salinan data). Session & role ditentukan server.
+        DelLearnApi.saat401(sesiBerakhir);
+        DelLearnApi.saatWajibGantiPassword(wajibGantiPassword);
+        const sesi = await muatSesi();
+        if (!sesi.ok) {
+            if (document.body.dataset.page !== 'login') {
+                tampilkanGagalMuat(sesi.pesan);
+                return;
+            }
+            // Halaman login tetap dapat dipakai; pesan ditampilkan di kotak peringatan login
+            try {
+                window.sessionStorage.setItem(AKSES_KEY, sesi.pesan);
+            } catch (error) {
+                // sessionStorage tidak tersedia
+            }
+        }
         // Cek login & role dulu; bila ditolak, halaman dialihkan dan isinya tidak disiapkan
         if (!jagaHalaman()) {
             return;
         }
         const user = getCurrentUser();
+        // Halaman yang sudah terhubung backend: data dimuat dari API dulu (lihat HALAMAN_SERVER)
+        const data = await muatDataHalaman(document.body.dataset.page);
+        if (halamanDialihkan) {
+            return;   // session berakhir saat memuat → sedang dialihkan ke login
+        }
         if (user) {
             terapkanTampilanRole(user);
+        }
+        if (!data.ok) {
+            initSidebarToggle();
+            tampilkanGagalMuat(data.pesan);
+            return;
         }
         initSidebarToggle();
         // Tombol unduh file tugas yang disimpan di penyimpanan file browser (tautanLampiran)
@@ -15450,20 +17833,42 @@ if (typeof document !== 'undefined') {
         // Baris daftar Pretest/Modul/Aktivitas/Latihan/Kuis/Tugas yang dapat diklik → Pemantauan
         pasangKlikBarisPantau();
         const init = PAGE_INIT[document.body.dataset.page];
-        if (init) {
-            init();
+        try {
+            if (init) {
+                init();
+            }
+        } finally {
+            selesaiMemuat();   // isi halaman tidak boleh tersembunyi selamanya walau init gagal
         }
         // Breadcrumb dinamis, riwayat navigasi sesi & tombol ← Kembali
         if (user && !halamanDialihkan) {
             renderNavigasi(user);
         }
+        selesaiMemuat();
     });
 
     // Tombol Back/Forward dapat menampilkan halaman dari cache browser tanpa memuat ulang script.
-    // Cek session lagi agar halaman internal tidak terbuka setelah logout.
-    window.addEventListener('pageshow', event => {
+    // Cek session lagi ke server agar halaman internal tidak terbuka setelah logout.
+    window.addEventListener('pageshow', async event => {
         if (event.persisted) {
-            jagaHalaman();
+            const sesi = await muatSesi();
+            if (sesi.ok) {
+                jagaHalaman();
+            }
         }
     });
+}
+
+// Tanda "memuat" (dipasang api.js) dilepas setelah halaman siap
+function selesaiMemuat() {
+    document.documentElement.classList.remove('dl-memuat');
+}
+
+// Server tidak dapat dihubungi saat halaman dibuka: isi halaman tidak ditampilkan, diganti pesan + tombol coba lagi
+function tampilkanGagalMuat(pesan) {
+    const wadah = document.querySelector('.content') || document.querySelector('main') || document.body;
+    wadah.innerHTML = `<div class="alert alert-error" id="gagal-muat" role="alert">${iconHtml('info', '')}<span>${escapeHtml(pesan)}</span></div>`
+        + '<p><button type="button" class="btn btn-primary" id="btn-muat-ulang">Coba Lagi</button></p>';
+    document.getElementById('btn-muat-ulang').addEventListener('click', () => window.location.reload());
+    selesaiMemuat();
 }

@@ -1,0 +1,8 @@
+# Folder database/ berisi schema, seed (termasuk kunci jawaban bank soal), skrip CLI, dan file ekspor
+# data peserta → tidak boleh dibuka lewat browser bila project disajikan Apache.
+Require all denied
+
+# Kecuali alat ekspor migrasi: harus dibuka dari alamat yang sama dengan aplikasi DelLearn.
+<Files "export-localstorage.html">
+    Require all granted
+</Files>

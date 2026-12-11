@@ -246,7 +246,7 @@ Dimulai 28 September 2026 atas permintaan pemilik: semua menu sidebar dibuat ben
 
 **PENTING — hanya simulasi frontend:** akun demo & password tertulis di `assets/js/script.js` dan session disimpan di `localStorage` (`dellearn.auth.v1`). Siapa pun dapat melihat/mengubahnya lewat DevTools. Proteksi halaman (`requireAuth()` / `requireRole()`) hanya mengatur tampilan di browser, **bukan keamanan backend**. Keamanan sungguhan memerlukan server (backend) — di luar cakupan project client-side ini.
 
-- Akun demo: Admin `admin@dellearn.id` / `admin123`; Pengajar `pengajar@dellearn.id` / `guru123` (= Andi Saputra, `pengajarId` 1); Peserta `peserta@dellearn.id` / `siswa123` (= Budi Santoso, `pesertaId` 1). Tidak ada akun baru yang dibuat otomatis.
+- Akun demo (simulasi frontend, sudah tidak dipakai sejak login server M8): Admin `admin@dellearn.id`; Pengajar `pengajar@dellearn.id` (= Andi Saputra, `pengajarId` 1); Peserta `peserta@dellearn.id` (= Budi Santoso, `pesertaId` 1). Password demo tidak dicatat di dokumentasi. Tidak ada akun baru yang dibuat otomatis.
 - Halaman baru: `pages/login.html`, `pages/dashboard-pengajar.html`, `pages/dashboard-peserta.html`, `pages/kelas-saya.html`, `pages/modul-saya.html`, `pages/aktivitas-saya.html`, `pages/latihan-saya.html`, `pages/kuis-saya.html`, `pages/to-pts-saya.html`, `pages/to-pas-saya.html`, `pages/nilai-saya.html`.
 - Admin: halaman & sidebar lama tidak berubah; header kini "Portal Admin" + nama dari session + tombol Keluar.
 - Pengajar: memakai halaman yang sudah ada (Pertemuan, Modul, Tugas, Kuis, TO PTS/PAS, Detail Kelas, Rekap Nilai) dengan sidebar Pengajar; data dibatasi ke kelas yang diampu (`pengajarId`); TO hanya dapat dilihat (dikelola Admin); tautan ke halaman Admin disembunyikan.
@@ -287,6 +287,174 @@ Koleksi baru (pola `dellearn.<nama>.v1`): `dellearn.evaluasi.v1` (Pretest/Aktivi
 **Keputusan pemilik untuk P4 (7 Oktober 2026):** P4 harus benar-benar menyelesaikan sisi Pengajar (bukan tombol CRUD kosong): Tambah/Edit/Hapus/Preview untuk setiap jenis konten, editor soal (pertanyaan, pilihan A–D, jawaban benar, pembahasan), perubahan soal langsung terlihat peserta, tetap memakai role restriction & `localStorage` yang ada. Aktivitas Interaktif mendapat model **Menjodohkan** selain Pilihan Ganda & Benar/Salah. **Upload gambar & PDF Modul ikut P4.** P4 tidak ditandai selesai sebelum pemilik menguji manual.
 
 **Perubahan data P4 (tanpa koleksi baru, kunci `localStorage` tetap):** TO mendapat isian `soal` (TO lama tanpa `soal` tetap memakai bank); tipe soal baru `jodoh` `{ kiri[], opsi[] (urut abjad), kunci[] }` khusus Aktivitas; tugas mendapat `lampiran { nama, ukuran, tipe, data }`; pengumpulan peserta menyimpan isi lampiran; modul menyimpan `gambar { nama, ukuran, data, keterangan }` (Tulis Materi) dan isi PDF `file.data` (Upload PDF). Batas file yang disimpan di browser: PDF modul 1 MB, gambar 500 KB, lampiran tugas 500 KB; bila penyimpanan browser penuh, data tidak disimpan dan muncul pesan.
+
+---
+
+# BACKEND — MILESTONE 1 (Audit, Rancangan & Implementasi Database)
+
+Dimulai 10 Desember 2026. PHP Native 8 + PDO + MariaDB/MySQL (XAMPP). Frontend, localStorage, sessionStorage, dan IndexedDB **tidak diubah**.
+
+| Status | Pekerjaan | Bukti |
+| --- | --- | --- |
+| `[?]` | Audit project & rancangan database (27 tabel, 2 view, 10 trigger) | `docs/DATABASE-DESIGN.md`, `docs/BACKEND-PLAN.md` |
+| `[?]` | Database `dellearn_db` dibuat di XAMPP + seed (5 mapel, 600 soal bank) | `database/schema.sql`, `database/seeds/` |
+| `[?]` | Koneksi PHP PDO (user terbatas `dellearn_app`, kredensial di `backend/.env` — tidak di Git) | `backend/config/database.php`, `backend/tests/cek_koneksi.php` |
+| `[?]` | Pengujian database: 65/65 lulus | `database/tests/uji_database.php`, `docs/DATABASE-TESTING.md` |
+| `[?]` | Alat migrasi localStorage/IndexedDB → MySQL (teruji dengan data uji; **belum dijalankan pada data asli**) | `database/migrations/` |
+
+Status `[?]`: dikerjakan & diuji Claude, menunggu pemeriksaan pemilik.
+
+# BACKEND — MILESTONE 2 (Fondasi API & Autentikasi)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-2.md`. Struktur tabel, data database, frontend (HTML/CSS/`script.js`), localStorage, dan IndexedDB **tidak diubah**; tidak ada akun yang dibuat; migrasi data browser tidak dijalankan.
+
+| Status | Pekerjaan | Bukti |
+| --- | --- | --- |
+| `[?]` | Front controller, router (404/405), request/response JSON baku, error handler terpusat (tanpa detail internal) | `backend/public/index.php`, `backend/src/Core/` |
+| `[?]` | Login / logout / me dengan session PHP + `password_verify` + `session_regenerate_id` | `AuthController`, `AuthService`, `UserRepository` |
+| `[?]` | Session aman (HttpOnly, SameSite=Lax, Secure di HTTPS, strict mode, batas waktu) & CSRF (`hash_equals`) | `Core/Session.php`, `CsrfService`, `CsrfMiddleware` |
+| `[?]` | Middleware login & role + pemeriksaan akses kelas/peserta per role | `AuthMiddleware`, `RoleMiddleware`, `AksesService`, `/akses/*` |
+| `[?]` | Perlindungan folder untuk Apache (hanya `backend/public/` terbuka; `database/` ditutup) | `backend/.htaccess`, `database/.htaccess` |
+| `[?]` | Pengujian: `uji_api` 32/32, `uji_auth` 65/65 (juga lulus lewat Apache), regresi `uji_database` 65/65 | `backend/tests/` |
+
+Belum: integrasi frontend ke API, endpoint data (M3), akun nyata (dibuat manual dengan `database/seeds/buat_akun.php`), batas percobaan login. Milestone 3 belum dimulai.
+
+**Review akhir M2 (10 Desember 2026):** semua uji diulang dan lulus; uji tambahan sesi kedaluwarsa lulus. Ditemukan 10 catatan (tidak ada yang Kritis saat ini) — daftar di `docs/BACKEND-MILESTONE-2.md` §13.
+
+**Hardening M2 (10 Desember 2026, disetujui pemilik):**
+
+| Status | Temuan | Hasil |
+| --- | --- | --- |
+| `[?]` | T-2 PATH_INFO melewati `.htaccess` | Diperbaiki (aturan berbasis folder); sebelum: 5 alamat dijalankan → sesudah: 62 variasi alamat tertutup (Apache sementara) |
+| `[?]` | T-3 timing login | Diperbaiki (hash pembanding sekali); selisih median 48,6 ms → ≤ 0,5 ms (30 sampel) |
+| `[?]` | T-4 GC session | Diperbaiki (folder session sendiri + gc 7800 dtk); GC aplikasi lain tidak lagi menghapus session |
+| `[?]` | T-5 router tanpa perlindungan bawaan | Diperbaiki (`publik`/`login`/`role`, CSRF otomatis, `src/routes.php`) |
+| `[?]` | T-6 `.git`/`.claude` tersaji | Diperbaiki (`.htaccess` root project) |
+
+Uji final: `uji_api` 43/43, `uji_auth` 65/65, `uji_database` 65/65, `uji_keamanan` 73/73 (sebelum perbaikan 51/22).
+
+**Uji di Apache XAMPP sungguhan (10 Desember 2026):** Alias `/dellearn` ditambahkan ke `httpd-xampp.conf` atas persetujuan pemilik (cadangan `httpd-xampp.conf.bak-dellearn`). Lewat `http://localhost/dellearn`: health/Dashboard/login 200; `uji_keamanan` 73/73, `uji_api` 39/39, `uji_auth` 65/65, pemeriksaan tambahan timing & session 7/7; tidak ada error PHP di log Apache. Rincian: `docs/BACKEND-MILESTONE-2.md` §15. Masih terbuka: T-1 (batas percobaan login, perlu tabel baru), T-7. (T-9 diputuskan & diterapkan di M3.)
+
+**Milestone 2 dinyatakan SELESAI oleh pemilik (10 Desember 2026).**
+
+# BACKEND — MILESTONE 3 (API Master Data)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-3.md`. Backend saja — frontend, struktur tabel, konfigurasi XAMPP **tidak diubah**; tidak ada akun/data permanen yang dibuat; migrasi tidak dijalankan.
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | 1 — Kontrak data | Disetujui pemilik (A1 kode kelas boleh sama, B batas panjang, C pindah kelas lewat PUT) |
+| `[x]` | 2 — Kelas & Mapel | `/mapel`, `/kelas` CRUD (hapus lunak) — 35 uji lulus |
+| `[x]` | 3 — Pengajar + T-9 | `/pengajar` CRUD, kode PGJ dari ID, profil Tidak Aktif tidak boleh login — 34 uji lulus |
+| `[x]` | 4 — Peserta + keanggotaan | `/peserta` CRUD, pindah kelas + riwayat Keluar, NIS aman paralel, kapasitas terkunci — 43 uji lulus |
+| `[x]` | 5 — Pertemuan | CRUD + akses override + jadwal/status efektif di server, konten dilepas saat dihapus — 35 uji lulus |
+| `[x]` | 6 — Pengujian & regresi | `uji_master` 148/148 (bawaan) & 158/158 (Apache XAMPP, + 10 uji paralel); regresi M1–M2 semua lulus |
+| `[x]` | 7 — Dokumentasi | `docs/BACKEND-MILESTONE-3.md` (+ kebutuhan pengelolaan akun §9) |
+
+Angka uji per tahap = baris `[LULUS]` per bagian pada run final (tanpa pemeriksaan pembersihan); 23 rute M3 (laporan awal menyebut 22 — dikoreksi).
+
+**Milestone 3 dinyatakan SELESAI oleh pemilik (10 Desember 2026).** Masih terbuka: T-1 (wajib sebelum produksi), integrasi frontend + migrasi (tahap tersendiri), pengelolaan akun (§9 dokumen M3).
+
+# BACKEND — MILESTONE 4 (Materi & File)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-4.md`. Backend saja — frontend, struktur tabel, konfigurasi XAMPP, `php.ini` **tidak diubah**; tidak ada akun/data permanen; migrasi tidak dijalankan.
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | 0 — Ruang lingkup & ketergantungan | Sesuai BACKEND-PLAN; kunci alur berurutan dipindah ke M5 (butuh data Pretest) |
+| `[x]` | 1 — Berkas (upload & unduh berizin) | Pemeriksaan isi file, nama acak di luar web, hak unduh = hak baca modul — 27 uji lulus |
+| `[x]` | 2 — Modul | CRUD + validasi frontend + akses peserta per jadwal pertemuan — 50 uji lulus |
+| `[x]` | 3 — Progres & pemantauan modul | Dicatat hanya saat Berjalan, Selesai tidak turun, pemantauan pengampu — 17 uji lulus |
+| `[x]` | 4 — Pengujian & regresi | `uji_materi` 96/96 (bawaan) & 104/104 (Apache XAMPP, + 8 uji penyimpanan); regresi M1–M3 semua lulus |
+| `[x]` | 5 — Dokumentasi | `docs/BACKEND-MILESTONE-4.md` |
+
+Koreksi dokumentasi M3 (10 Desember 2026): jumlah rute M3 = 23 (sebelumnya tertulis 22); keterangan angka uji per modul vs total; catatan penandaan komponen dipindah ke M5. **Milestone 4 dinyatakan SELESAI oleh pemilik (10 Desember 2026).**
+
+# BACKEND — MILESTONE 5 (Evaluasi & Pengerjaan)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-5.md`. Backend saja — frontend, struktur tabel, konfigurasi XAMPP, `php.ini` **tidak diubah**; tidak ada akun/data permanen; migrasi tidak dijalankan. 19 rute baru (total 59).
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | E — Pretest, Latihan Soal, Kuis | CRUD + validasi frontend + komponen siap — 26 uji lulus |
+| `[x]` | Q — Kelola Soal | PG/BS/Menjodohkan, soal yang sudah dijawab dibuat versi baru — 14 uji lulus |
+| `[x]` | T — Try Out PTS/PAS | Jadwal Admin, cakupan pertemuan, soal dari bank — 15 uji lulus |
+| `[x]` | A — Aktivitas Interaktif 8 tipe | Validasi per tipe, gambar kartu, urutan — 27 uji lulus |
+| `[x]` | P — Pengerjaan & penilaian server | Mulai/jawab/selesai, sekali vs diulang, waktu, jadwal, token HMAC — 54 uji lulus |
+| `[x]` | L — Kunci alur berurutan | Pretest → Modul → Aktivitas → Latihan → Kuis (termasuk modul M4) — 13 uji lulus |
+| `[x]` | M — Pemantauan | Admin & pengampu — 8 uji lulus |
+| `[x]` | Pengujian & regresi | `uji_evaluasi` 158/158 (bawaan) & 162/162 (Apache, + 4 uji paralel); regresi M1–M4 lewat Apache semua lulus |
+| `[x]` | Dokumentasi | `docs/BACKEND-MILESTONE-5.md` |
+
+**Menunggu pemeriksaan pemilik.** Masih terbuka: T-1 (wajib sebelum produksi), gerbang tanggal/jam TO (keputusan pemilik), Tugas (M6), integrasi frontend + migrasi.
+
+Koreksi pemeriksaan akhir M5 (10 Desember 2026): angka "0 trigger" berasal dari skrip pemeriksaan yang memakai user aplikasi (tanpa hak TRIGGER). Dibaca dengan root: **10 trigger lengkap**, identik dengan `schema.sql`. Pemilik melanjutkan ke M6.
+
+# BACKEND — MILESTONE 6 (Tugas)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-6.md`. Cakupan **Tugas saja** (keputusan pemilik); rekap nilai & dashboard dipindah ke milestone tersendiri sebelum M7. Backend saja — frontend, struktur tabel, konfigurasi XAMPP, `php.ini` **tidak diubah**; tidak ada akun/data permanen; migrasi tidak dijalankan. 9 rute baru (total 68).
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | K — Kelola tugas | CRUD + validasi frontend, judul unik per kelas, role & kelas, hapus lunak — 17 uji lulus |
+| `[x]` | F — Berkas tugas | Dokumentasi soal (PDF/JPG/PNG) & file jawaban (+DOCX), isi file diperiksa, hak unduh — 17 uji lulus |
+| `[x]` | S — Pengumpulan | Ketik/upload, terlambat (s.d. detik :59), kirim ulang, status tugas, jadwal pertemuan, privasi — 25 uji lulus |
+| `[x]` | N — Penilaian | Nilai 0–100 + feedback, ubah nilai, batas pengajar, terkunci setelah dinilai — 9 uji lulus |
+| `[x]` | P — Daftar pengumpulan | Status & ringkasan, Ditutup → "Tidak mengumpulkan", pindah kelas, hapus tugas — 9 uji lulus |
+| `[x]` | Pengujian & regresi | `uji_tugas` 79/79 (bawaan) & 83/83 (Apache, + 4 uji paralel/storage); regresi M1–M5 lewat Apache semua lulus |
+| `[x]` | Dokumentasi | `docs/BACKEND-MILESTONE-6.md`, `BACKEND-PLAN.md` |
+
+**Disetujui pemilik:** pemilik melanjutkan ke M7 (Rekap nilai & dashboard).
+
+# BACKEND — MILESTONE 7 (Rekap Nilai & Dashboard)
+
+Dikerjakan 10 Desember 2026. Rincian: `docs/BACKEND-MILESTONE-7.md`. Hanya backend: frontend, tabel, trigger, konfigurasi XAMPP, dan `php.ini` **tidak diubah**. Tidak ada akun/data permanen, dan migrasi tidak dijalankan. Ada 3 rute baru (total 71).
+
+Keputusan pemilik:
+- `v_rekap_nilai` diubah (`CREATE OR REPLACE`, file `database/perubahan/001_m7_v_rekap_nilai.sql`, `schema.sql` diselaraskan) agar tugas, kuis, dan TO yang dihapus lunak tidak dihitung;
+- kuis yang dihapus tidak dihitung;
+- dashboard Pengajar mengikuti frontend.
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | Perubahan view | Filter `deleted_at IS NULL` di 4 subquery; akun aplikasi tetap dapat membaca; data historis tetap tersimpan |
+| `[x]` | R — Perhitungan rekap | Nilai efektif, nilai dasar, nilai akhir 20/20/30/30, pembulatan JS, ringkasan — 16 uji lulus |
+| `[x]` | F — Filter & urutan | kelasId, mapel, cari (nama/NIS), validasi — 12 uji lulus |
+| `[x]` | A — Hak akses | Admin semua, Pengajar kelas diampu, Peserta hanya Nilai Saya — 8 uji lulus |
+| `[x]` | S — Nilai Saya | Nilai sendiri + riwayat — 5 uji lulus |
+| `[x]` | D — Dashboard | Admin, Pengajar, Peserta sesuai frontend — 20 uji lulus |
+| `[x]` | H / P — Item dihapus & pindah kelas | Tidak dihitung, histori tetap; rekap kelas lama dihitung ulang — 8 + 3 uji lulus |
+| `[x]` | X — Konsistensi | Kelas kosong, API = view, bank soal utuh, paritas 401 kasus dengan `hitungNilaiAkhir()` frontend (Node.js) — 5 uji lulus |
+| `[x]` | Pengujian & regresi | `uji_laporan` 79/79 (bawaan) & 79/79 (Apache); regresi M1–M6 lewat Apache semua lulus |
+| `[x]` | Dokumentasi | `docs/BACKEND-MILESTONE-7.md`, `BACKEND-PLAN.md` |
+
+**Menunggu pemeriksaan pemilik.** Masih terbuka:
+- T-1 (wajib sebelum produksi);
+- pembersih berkas yatim (saat ini 0 berkas yatim);
+- integrasi frontend;
+- migrasi data browser.
+
+**Disetujui pemilik:** pemilik melanjutkan ke M8.
+
+# M8 — Integrasi Frontend & Migrasi Data
+
+Rincian: `docs/FRONTEND-INTEGRATION-MILESTONE-8.md`.
+
+| Status | Tahap | Hasil |
+| --- | --- | --- |
+| `[x]` | 1 — Audit & pemetaan | Inventaris LocalStorage/IndexedDB, pemetaan fitur → 71 endpoint (tidak perlu endpoint baru), rencana integrasi & migrasi. Kode, data browser, dan database tidak diubah |
+| `[x]` | 2 — Fondasi integrasi & autentikasi | `assets/js/api.js` (lapisan API tunggal); login/logout/session dari backend; CSRF otomatis; galat jaringan & sesi berakhir; panel & password demo dihapus (K1); `migrasiData()` tidak lagi otomatis. Uji browser Chrome (Apache) 54/0; regresi `uji_api` 39/0, `uji_auth` 65/0, `uji_keamanan` 73/0 |
+| `[x]` | 3 — Fitur Admin | Dashboard (`GET /dashboard`), Data Kelas, Form Kelas, Data Pengajar, Data Peserta, Pertemuan, Detail Kelas, Rekap Nilai membaca & menyimpan lewat API ("mode server" di `script.js`; tulis LocalStorage ditolak di halaman ini). Tanpa endpoint baru, skema tetap, desain tetap. Uji browser Chrome (Apache) 145/0 (dua kali run), mode lokal 7/0, Tahap 2 diulang 54/0, regresi M1–M7 828/0. **Disetujui pemilik (11 Desember 2026)**; keputusan: kelas pertemuan **dikunci saat edit** (opsi a). Belum diuji (dibawa ke pengujian akhir): cetak rekap, paginasi > 10 baris |
+| `[x]*` | 4 — Fitur Pengajar | Dashboard Pengajar, Modul (+ unggah/unduh PDF & gambar), Tugas (+ dokumentasi soal), Pengumpulan & penilaian/feedback, Pretest/Aktivitas/Latihan (+ gambar kartu, urutan), Kuis, TO (Pengajar lihat & kelola soal; jadwal Admin), Kelola Soal, Pemantauan, pratinjau staf — semua lewat API. **ID soal server dipertahankan** saat edit (versi soal M5 berjalan: soal yang sudah dijawab → versi baru, jawaban lama utuh). Tanpa endpoint baru, skema tetap, desain tetap; hanya `script.js` diubah. Uji browser Chrome (Apache) 95/0 (2 pengajar & 2 kelas untuk isolasi akses, mobile 390px); Tahap 3 diulang 145/0, Tahap 2 54/0, mode lokal 7/0, regresi M1–M7 828/0. **Disetujui pemilik** |
+| `[x]*` | 5 — Fitur Peserta | Dashboard Peserta, Kelas Saya, Pertemuan (alur & kunci dari server), Modul (baca, progres, PDF/unduh), Pretest/Latihan/Kuis/TO lewat percobaan M5 (jawaban disimpan per pilihan, timer dari server, pulih setelah refresh, kirim & nilai oleh server, sekali kerja/boleh ulang sesuai jenis), Aktivitas 8 tipe (isi tanpa kunci dari server, dinilai server), Tugas (ketik/upload, kirim ulang, terlambat, nilai & feedback), Nilai Saya (`GET /nilai-saya`), riwayat belajar. Tanpa endpoint baru, skema tetap, desain tetap; hanya `script.js` diubah. Uji browser Chrome (Apache) 109/0 (2 peserta & 2 kelas untuk isolasi, mobile 390px); Tahap 4 diulang 95/0, Tahap 3 145/0, Tahap 2 54/0, mode lokal 7/0, regresi M1–M7 828/0. **Disetujui pemilik**; "Lihat Jawaban" aktivitas tetap daftar jawaban dari server |
+| `[~]` | 6 — Migrasi data | **Audit, backup, pemetaan, dan dry-run selesai (11 Desember 2026). Migrasi sungguhan dijalankan di Tahap 6e (lihat baris 6e); akun belum dibuat.**<br>• **Sumber:** Chrome Profile 1, `http://127.0.0.1:5500`: 17 kunci, schema v8, 1 file IndexedDB tanpa rujukan.<br>• **Backup** di `database/migrations/ekspor/` (diabaikan Git), terverifikasi 11/0. Data browser dibaca ulang → identik dengan backup.<br>• **Isi data:** 99,2% identik dengan data contoh bawaan; buatan pengguna 12 record.<br>• **Dry-run:** semua 2.044 record → 4.471 baris dapat dimigrasi; 9.177/9.177 relasi; 0 duplikat/CHECK/trigger/kolom gagal.<br>• **Bukti tanpa penulisan:** penghitung tulis sesi 0; checksum 27 tabel & AUTO_INCREMENT sama sebelum/sesudah.<br>• **Alat:** dry-run murni (`simulasi_db.php` baru, koneksi READ ONLY), `--execute` dikunci (`EKSEKUSI_DIIZINKAN = false`); uji alat 13/0.<br>• **Regresi:** M1–M7 828/0; M8 Tahap 2 54/0, Tahap 3 145/0, Tahap 4 95/0, Tahap 5 109/0, mode lokal 7/0.<br>• **Menunggu keputusan K2–K5 & persetujuan migrasi.** Rincian: `docs/M8-MIGRATION-AUDIT.md`, `docs/M8-MIGRATION-MAPPING.md`, `docs/M8-MIGRATION-DRY-RUN.md` |
+| `[x]*` | 6a — Audit validasi & persiapan migrasi | **11 Desember 2026.** Keputusan pemilik dicatat: sumber Profile 1; Default hanya arsip; data bawaan ditandai `data_awal`; `kuis.v1`/`tugas.v1`/`banksoal.v1` & PNG IndexedDB tidak dimigrasi; akun dibuat setelah migrasi.<br>• **Validasi diperbaiki:** nama orang (peserta, pengajar, `buat_akun.php`) kini hanya huruf, spasi, titik, apostrof, dan tanda hubung. Aturan sama di backend (`Masukan::POLA_NAMA_ORANG`) dan frontend; nama frontend peserta kini juga maks. 100. `buat_akun.php`: nama dirapikan & divalidasi, maks. 100, email ≤ 191, format username sama dengan login, password maks. 72 byte (batas bcrypt).<br>• **Validasi lain diaudit, sudah ada:** email, NIP, kapasitas, nilai 0–100, durasi/jumlah soal, tanggal/waktu, upload, relasi ID, dan hak akses. Tidak ada field telepon di skema.<br>• **Penanda `data_awal`:** `lengkapi-ekspor.js` mencatat `identikBawaan`; importer menandai nilai/percobaan/pengumpulan yang identik bawaan sebagai `data_awal` (85/85 nilai, 1.409/1.416 percobaan, 149/150 pengumpulan). Isi & relasi tetap; skema tidak diubah.<br>• **Dry-run ulang:** 2.044 → 4.471 baris, 9.177/9.177 relasi, 0 masalah, 0 penulisan, snapshot sama. `--execute` tetap ditolak (exit 4).<br>• **Uji:** validasi API 82/0 & validator frontend 36/0. Regresi M1–M7 828/0. M8 Tahap 2 54/0, Tahap 3 145/0, Tahap 4 95/0, mode lokal 7/0. Tahap 5 109/0 — run pertama gagal di persiapan pertemuan (0/2, penyebab tidak tercatat); dua run berikutnya 109/0.<br>• **Menunggu:** penandaan tabel tanpa kolom `sumber` & persetujuan migrasi. Rincian: `docs/FRONTEND-INTEGRATION-MILESTONE-8.md` §Tahap 6a |
+| `[x]` | 6b — Rancangan kolom `sumber` | **11 Desember 2026. Rancangan disetujui pemilik (diterapkan di 6c).** Keputusan pemilik: nilai `data_awal`/`migrasi`/`manual`, kolom boleh ditambah, telepon tidak ditambah. Audit struktur nyata: hanya `nilai`, `percobaan`, `pengumpulan_tugas`, `berkas` yang punya `sumber`. Usulan: 9 tabel baru (kelas, peserta, pengajar, pertemuan, modul, tugas, evaluasi, soal, progres_modul), `ENUM('data_awal','manual','migrasi') NOT NULL DEFAULT 'manual'`; `percobaan`/`pengumpulan_tugas` diselaraskan `aplikasi` → `manual`. Tanpa perubahan API/frontend/aturan bisnis. **Menunggu persetujuan.** Rincian: `docs/M8-MIGRATION-SOURCE-PLAN.md` |
+| `[x]` | 6c — Penerapan kolom `sumber` | **11 Desember 2026. Skema `dellearn_db` diubah (perubahan 002, disetujui); hasil disetujui pemilik; migrasi sungguhan BELUM dijalankan.**<br>• **Backup penuh** `ekspor/dellearn_db-backup-sebelum-6c-20261211.sql` diuji pulih ke database sementara (identik).<br>• **Gladi** perubahan & rollback di salinan; gladi menemukan & memperbaiki `updated_at` yang ikut berubah.<br>• **Perubahan:** 9 kolom baru + `percobaan`/`pengumpulan_tugas` `aplikasi` → `manual` = 13 kolom `sumber`. Bank soal 600/600 `data_awal`. Baris, ID, isi, FK (56), index (112), trigger (10), view, dan CHECK identik sebelum/sesudah.<br>• **File:** `schema.sql`, seed bank soal (+ generator), importer (penanda 12 tabel + pengaman kolom/Default/koleksi lama), skrip `perubahan/002` + rollback.<br>• **Dry-run Profile 1:** 2.044 → 4.471 baris, 9.177/9.177 relasi, 0 masalah, 0 penulisan.<br>• **Uji:** `sumber` lewat API 28/0, alat dry-run 13/0, M1–M7 828/0, M8 54/145/95/109, mode lokal 7/0, validasi 82/0 + 36/0.<br>• **Menunggu:** persetujuan migrasi sungguhan. Rincian: `docs/M8-MIGRATION-SOURCE-PLAN.md` §13 |
+| `[x]*` | 6d — Persiapan akhir migrasi (preflight) | **11 Desember 2026. Siap dimigrasi; migrasi sungguhan BELUM dijalankan (`EKSEKUSI_DIIZINKAN = false`, tanpa `--execute`, tanpa akun).**<br>• **Audit ulang** file Profile 1 52/0: metadata Profile 1, SHA-256 dicatat; 12 koleksi sah tanpa koleksi lama; 0 ID ganda; 8.241 rujukan valid; 10/10 file tersedia; PNG tanpa rujukan tetap di arsip. File lengkap diturunkan ulang dari backup → identik.<br>• **Backup** `ekspor/dellearn_db-backup-sebelum-migrasi-6d-20261211.sql` (SHA-256 `0702e9c0…4c860`) lulus uji pulih.<br>• **Normalisasi waktu** tepat 20 hasil kuis data awal (`selesai = mulai`), daftar ID dikunci di importer; selain itu ditolak.<br>• **Importer diperkuat** (tanpa perubahan skema/API/frontend): hash file disetujui untuk `--execute`, kunci satu proses, tolak sisa file storage, gerbang eksekusi (dilewati, relasi hilang, file hilang, normalisasi di luar persetujuan), laporan total `data_awal`/`migrasi`, file, normalisasi per ID.<br>• **Dry-run:** 2.044 → 4.471 baris, 9.177/9.177 relasi, 0 UNIQUE/CHECK/tipe/trigger, 0 penulisan, snapshot identik; `data_awal` 2.132 / `migrasi` 32; soal 995 pakai bank + 10 pakai ulang + 120 baru; 10 file.<br>• **Uji:** perlindungan importer 29/0, alat dry-run 13/0, `sumber` 28/0, M1–M7 828/0, M8 54/145/95/109, mode lokal 7/0, validasi 82/0 + 36/0.<br>• **Database:** 0 akun & 0 data migrasi; seed & 600 bank soal `data_awal` utuh; storage bersih.<br>• **Menunggu:** persetujuan eksplisit migrasi sungguhan, lalu pembuatan akun. Rincian: `docs/M8-MIGRATION-PREFLIGHT.md` |
+| `[x]*` | 6e — Migrasi data sungguhan | **11 Desember 2026, 15.24 WIB. BERHASIL — dijalankan satu kali atas persetujuan pemilik; importer dikunci kembali (`EKSEKUSI_DIIZINKAN = false`); akun BELUM dibuat.**<br>• **Sebelum:** drive C: kosong 123 GB (kebutuhan < 2 MB). Hash sumber cocok. Audit 52/0, dry-run lulus. Database = kondisi 6d. Backup `ekspor/dellearn_db-backup-tepat-sebelum-6e-20261211.sql` (SHA-256 `42476a23…a0fafa0bad`) lulus uji pulih.<br>• **Hasil:** 2.044 record → 4.471 baris (per tabel = dry-run). 9.177 relasi, 0 yatim. 0 UNIQUE/CHECK/tipe/trigger gagal. 10 file tersalin (ukuran & SHA-256 cocok). Tepat 20 normalisasi `selesai = mulai`; 1.396 percobaan lain tidak berubah. `data_awal` 2.132 / `migrasi` 32 / `manual` 0. Struktur tidak berubah.<br>• **Integritas:** verifikasi 36/0 (run pertama 35/1: harapan uji keliru soal hitungan soal bank 995 = 980 + 15, data benar). `v_rekap_nilai` = rekap aplikasi lama 85/85. HTTP GET: health ok, API tanpa login 401, storage & `.env` 403, halaman 200. Importer menolak dijalankan ulang (kode 3/4).<br>• **Menunggu:** pembuatan akun (password dari pemilik), uji unduh berkas dengan login. Rincian: `docs/M8-MIGRATION-EXECUTION.md` |
+| `[?]` | 6f — Wajib ganti password, batas login (T-1), script 90 akun | **11 Desember 2026. Implementasi & pengujian selesai; akun di `dellearn_db` BELUM dibuat — menunggu persetujuan pemilik.**<br>• **Pola disetujui:** email `namapengguna@dellearn.id`, password awal diberikan langsung kepada masing-masing pengguna (tidak dicatat di dokumentasi), username NIS / kode pengajar / `admin`; 90 akun (1/4/85), 0 bentrok.<br>• **Skema (perubahan 003, hanya menambah):** `users.wajib_ganti_password` + tabel `login_percobaan` (SHA-256). Diterapkan ke `dellearn_db` setelah backup `ekspor/dellearn_db-backup-sebelum-6f-20261211.sql` (lulus uji pulih); rollback diuji. 28 tabel.<br>• **Wajib ganti password:** server memblokir semua API kecuali `/auth/me`, logout, `POST /auth/ganti-password` (403); halaman baru `pages/ganti-password.html` (gaya login); bcrypt, session & CSRF baru.<br>• **T-1:** 5 gagal/15 menit per akun/identitas, 50 per IP → 429 + Retry-After 15 menit; pesan sama untuk email terdaftar/tidak; tahan variasi huruf & header IP palsu.<br>• **`buat_akun_massal.php`:** PERIKSA/EXECUTE/VERIFIKASI; database utama dikunci; satu transaksi; `updated_at` profil tetap; tanpa password/email di keluaran.<br>• **Uji (database sementara):** script massal 35/0, HTTP 62/0, browser 23/0. **Regresi `dellearn_db`:** backend 827/828, browser & validasi lulus kecuali 11 cek berasumsi database kosong (uji_laporan 1, m8t3 8, uji_validasi 2) — lulus semua di salinan sebelum migrasi.<br>• **Menunggu:** persetujuan, nama tampilan Admin, konfirmasi email pengajar #2. Rincian: `docs/M8-ACCOUNT-CREATION-AUDIT.md` §9–§16 <br>• **Validasi akhir (11-12-2026):** regresi diperbaiki tanpa mengurangi assertion (fixture TO uji_laporan, nama uji uji_validasi, m8t3 dibandingkan dengan isi DB + paginasi) → semua suite lulus di `dellearn_db` (backend 828/828, m8t2 54, m8t3 146, m8t4 95, m8t5 109, cek_lokal 7, uji_validasi_fe 36, uji_validasi 82, uji_sumber 28). Fitur akun divalidasi di `dellearn_db` dengan akun sementara `@uji.invalid` (HTTP 63/63, browser 25/25), lalu dibersihkan (users 0, `login_percobaan` 0). Nama Admin ditetapkan "Administrator DelLearn"; pengaman DB utama kini tidak peka huruf. PERIKSA di `dellearn_db`: 90 akun, 0 bentrok, SIAP — **belum ada akun dibuat**. Menunggu: persetujuan eksekusi, keputusan email pengajar #2, rotasi password `dellearn_app` (lihat `docs/M8-ACCOUNT-CREATION-AUDIT.md` §17)<br>• **Finalisasi (11-12-2026, §18):** email login Rina = `rinawulandari@dellearn.id` (disetujui; email profil tetap); 5 TO PTS 23-10-2026 (ID 1110–1114, 0 percobaan) Terjadwal → **Selesai** (nilai/rekap/TO PAS tidak berubah); `docs/.htaccess` (403); password `dellearn_app` dirotasi; MariaDB `bind-address=127.0.0.1` (log Aria rusak bawaan XAMPP dipulihkan saat restart); root tidak diubah (phpMyAdmin & proyek lain). Regresi: backend 828/828, M8 411/411, validasi & sumber 146/146, akun 93/93. **Belum ada akun dibuat — menunggu persetujuan.**<br>• **90 AKUN DIBUAT (11-12-2026 19.42 WIB, §19):** EXECUTE sekali atas persetujuan pemilik, satu transaksi, exit 0 — 1 Admin "Administrator DelLearn" + 4 Pengajar + 85 Peserta, semua terhubung ke profil yang benar, bcrypt, wajib ganti password 90/90, 0 duplikat; email profil (termasuk Rina) tidak berubah. Backup `dellearn_db-backup-sebelum-pembuatan-90-akun-20261211.sql` (SHA-256 `913BD14D…D9F0B701`, uji pulih identik). Login 3 role (akun sungguhan, password awal tidak diganti) 30/30, frontend 32/32, alur ganti password/rate limit 88/88, regresi backend 828/828, M8 411/411, validasi & sumber 146/146. **Menunggu pemeriksaan pemilik.** |
+| `[ ]` | 7 | Pengujian akhir |
 
 ---
 

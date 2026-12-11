@@ -1,0 +1,3 @@
+# Folder docs/ berisi dokumentasi internal proyek (rencana, audit, pola akun awal) → tidak dibuka lewat browser
+# bila project disajikan Apache. Dokumen tetap dapat dibaca langsung dari folder proyek (editor / GitHub).
+Require all denied

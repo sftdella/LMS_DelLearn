@@ -1,0 +1,11 @@
+# DelLearn — perlindungan root project bila disajikan Apache (Alias /dellearn).
+# Tidak mengubah tampilan atau perilaku halaman frontend.
+#
+# Setiap path yang mengandung segmen berawalan titik ditolak: .git/, .claude/, .env, .gitignore,
+# .gitattributes, .htaccess, dll. Ekspresi memakai URI yang sudah di-decode Apache (%2egit → .git)
+# dan tidak membedakan huruf besar/kecil (/.GIT/ pada sistem file Windows = /.git/).
+<If "%{REQUEST_URI} =~ m#/\.#">
+    Require all denied
+</If>
+
+Options -Indexes

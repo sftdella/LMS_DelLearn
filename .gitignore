@@ -1,5 +1,41 @@
 # Pengaturan Claude Code lokal (berisi path folder komputer, bukan bagian aplikasi)
 .claude/
+# Kredensial database lokal (contoh tanpa password: backend/.env.example)
+backend/.env
+# File unggahan pengguna & hasil migrasi (bukan bagian kode)
+backend/storage/uploads/
+# File session login (berisi ID session aktif)
+backend/storage/sessions/
+# Kunci rahasia server (token pengerjaan; dibuat otomatis, tidak boleh dibagikan)
+backend/storage/rahasia/
+database/migrations/ekspor/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Penyimpanan lokal dan data sensitif
+backend/storage/
+.env
+.env.*
+!.env.example
+
+# Backup database
+*.sql
+*.sql.gz
+*.dump
+# File SQL proyek yang WAJIB ikut Git (struktur, seed, perubahan skema; tanpa data pengguna).
+# Backup di database/migrations/ekspor/ tetap diabaikan (folder itu dikecualikan seluruhnya di atas).
+!database/schema.sql
+!database/seeds/*.sql
+!database/perubahan/*.sql
+
+# Backup, arsip, kunci, dan ekspor data (mis. CSV peserta)
+*.bak
+*.key
+*.pem
+*.zip
+*.csv
+
+# File sementara dan log
+*.log
+*.tmp
