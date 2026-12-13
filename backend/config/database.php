@@ -48,6 +48,16 @@ function dellearn_config(): array
         'LOGIN_BATAS_IP'      => '50',   // gagal per alamat IP dalam satu jendela → dikunci (longgar: satu jaringan sekolah)
         'LOGIN_JENDELA_MENIT' => '15',
         'LOGIN_KUNCI_MENIT'   => '15',
+        // Deployment serverless/container (Vercel). Bawaan = perilaku XAMPP lama (file lokal).
+        'DEPLOY_SERVERLESS'   => '0',      // 1 = filesystem container tidak permanen → wajib session database, Blob, kunci dari env
+        'SESSION_DRIVER'      => 'file',   // file | database (tabel sesi_php)
+        'STORAGE_DRIVER'      => 'lokal',  // lokal | blob (Vercel Blob privat)
+        'BLOB_READ_WRITE_TOKEN' => '',
+        'BLOB_PREFIX'         => 'uploads',
+        'BLOB_API_VERSION'    => '13',
+        'KUNCI_PENGERJAAN'    => '',       // 64+ karakter hex; kosong = file storage/rahasia/kunci_pengerjaan.key
+        'TRUST_PROXY'         => '0',      // 1 = percayai X-Forwarded-Proto / X-Real-IP dari proxy (Vercel)
+        'DB_SSL_CA'           => '',       // path sertifikat CA database online (absolut atau relatif terhadap backend/)
     ];
 
     $dariFile = [];
@@ -105,14 +115,27 @@ function db(): PDO
     // Selisih zona waktu PHP (mis. +07:00) agar NOW() MySQL = waktu lokal aplikasi
     $offset = (new DateTimeImmutable('now'))->format('P');
 
+    // PHP 8.4+: Pdo\Mysql::ATTR_*; PDO::MYSQL_ATTR_* usang (deprecated) sejak PHP 8.5
+    $mysql = static fn (string $n): int => defined("Pdo\\Mysql::ATTR_{$n}") ? constant("Pdo\\Mysql::ATTR_{$n}") : constant("PDO::MYSQL_ATTR_{$n}");
+    $opsi = [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,   // prepared statement asli di server
+        PDO::ATTR_STRINGIFY_FETCHES  => false,
+        $mysql('INIT_COMMAND')       => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '{$offset}'",
+    ];
+    // Database online: koneksi TLS dengan verifikasi sertifikat server (CA dari penyedia database)
+    if ($c['DB_SSL_CA'] !== '') {
+        $ca = preg_match('#^([A-Za-z]:)?[\\\\/]#', $c['DB_SSL_CA']) ? $c['DB_SSL_CA'] : dirname(__DIR__) . '/' . ltrim($c['DB_SSL_CA'], '/\\');
+        if (!is_readable($ca)) {
+            throw new RuntimeException('Sertifikat CA database (DB_SSL_CA) tidak ditemukan.');
+        }
+        $opsi[$mysql('SSL_CA')] = $ca;
+        $opsi[$mysql('SSL_VERIFY_SERVER_CERT')] = true;
+    }
+
     try {
-        $pdo = new PDO($dsn, $c['DB_USER'], $c['DB_PASS'], [
-            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES   => false,   // prepared statement asli di server
-            PDO::ATTR_STRINGIFY_FETCHES  => false,
-            PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '{$offset}'",
-        ]);
+        $pdo = new PDO($dsn, $c['DB_USER'], $c['DB_PASS'], $opsi);
     } catch (PDOException $e) {
         // Jangan bocorkan host/user/password ke pengguna; rincian ke log server saja
         error_log('[DelLearn] Koneksi database gagal: ' . $e->getMessage());

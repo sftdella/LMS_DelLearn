@@ -1,0 +1,60 @@
+# DelLearn LMS — konfigurasi FrankenPHP (Caddy) untuk container Vercel.
+# Pengganti aturan Apache (.htaccess) yang tidak berlaku di luar XAMPP:
+#   - /backend/public/...  → selalu ke backend/public/index.php (front controller API, sama seperti RewriteRule)
+#   - frontend statis      → hanya /, index.html, layout.html, /assets/*, /pages/*
+#   - selain itu           → 404 (kode PHP, SQL, .env, dokumentasi tidak pernah disajikan)
+# HTTPS diakhiri oleh Vercel; container menerima HTTP biasa di port $PORT.
+
+{
+	# Sertifikat & HTTPS ditangani Vercel, bukan Caddy
+	auto_https off
+	admin off
+	frankenphp {
+		# Batas upload aplikasi: PDF/file tugas maks. 10 MB (catatan: platform Vercel dapat membatasi lebih kecil)
+		php_ini upload_max_filesize 10M
+		php_ini post_max_size 12M
+		php_ini memory_limit 256M
+		php_ini expose_php Off
+		php_ini display_errors Off
+		php_ini log_errors On
+		php_ini allow_url_fopen On
+	}
+}
+
+:{$PORT:80} {
+	# DELLEARN_ROOT hanya untuk uji lokal tanpa Docker; di container selalu /app
+	root * {$DELLEARN_ROOT:/app}
+	encode zstd gzip
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# Segmen berawalan titik (.env, .git, .htaccess, ...) selalu ditolak — sama dengan .htaccess root
+	@titik path_regexp titik /\.
+	handle @titik {
+		respond "Not Found" 404
+	}
+
+	# API DelLearn: /backend/public/<endpoint> → front controller (SCRIPT_NAME = /backend/public/index.php,
+	# sehingga Request.php membuang awalan /backend/public persis seperti di Apache)
+	@api path /backend/public /backend/public/*
+	handle @api {
+		rewrite * /backend/public/index.php?{query}
+		php
+	}
+
+	# Frontend statis (tanpa daftar isi folder)
+	@frontend path / /index.html /layout.html /assets/* /pages/*
+	handle @frontend {
+		file_server
+	}
+
+	# Semua path lain: tidak ada
+	handle {
+		respond "Not Found" 404
+	}
+}

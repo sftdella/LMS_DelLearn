@@ -30,16 +30,25 @@ final class Session
         if (session_status() === PHP_SESSION_ACTIVE) {
             return;
         }
-        $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443;
+        $https = Request::koneksiHttps();   // termasuk HTTPS yang diakhiri proxy Vercel (TRUST_PROXY=1)
         ini_set('session.use_strict_mode', '1');
         ini_set('session.use_only_cookies', '1');
         ini_set('session.use_trans_sid', '0');
         ini_set('session.cookie_httponly', '1');
-        ini_set('session.sid_length', '48');
-        ini_set('session.sid_bits_per_character', '6');
+        if (PHP_VERSION_ID < 80400) {
+            // PHP 8.4+ menandai kedua pengaturan ini usang (deprecated → ditolak penangan galat aplikasi);
+            // bawaan PHP 8.4+ sudah ID acak 128 bit dari CSPRNG.
+            ini_set('session.sid_length', '48');
+            ini_set('session.sid_bits_per_character', '6');
+        }
         // GC tidak boleh menghapus session yang masih dalam batas idle (+ jeda 10 menit)
         ini_set('session.gc_maxlifetime', (string) (self::batasMenit() * 60 + 600));
-        session_save_path(self::folder());
+        if (self::driver() === 'database') {
+            // Container Vercel: session di MySQL agar login bertahan saat instance berganti/dimulai ulang
+            session_set_save_handler(new SesiDatabase(db(), self::batasMenit() * 60 + 600), true);
+        } else {
+            session_save_path(self::folder());
+        }
         session_name(self::NAMA);
         session_set_cookie_params([
             'lifetime' => 0,          // cookie hilang saat browser ditutup
@@ -64,6 +73,20 @@ final class Session
     {
         $menit = (int) (dellearn_config()['SESSION_IDLE_MINUTES'] ?? 120);
         return $menit > 0 ? $menit : 120;
+    }
+
+    /**
+     * file (bawaan, XAMPP) atau database (tabel sesi_php). Pada DEPLOY_SERVERLESS=1 file session akan hilang saat
+     * instance berganti → ditolak tegas, bukan diam-diam membuat pengguna ter-logout.
+     */
+    public static function driver(): string
+    {
+        $c = dellearn_config();
+        $driver = $c['SESSION_DRIVER'] === 'database' ? 'database' : 'file';
+        if ($driver === 'file' && $c['DEPLOY_SERVERLESS'] === '1') {
+            throw new \RuntimeException('DEPLOY_SERVERLESS=1 mewajibkan SESSION_DRIVER=database.');
+        }
+        return $driver;
     }
 
     /** Folder file session DelLearn (SESSION_PATH relatif terhadap backend/ atau absolut); dibuat bila belum ada. */

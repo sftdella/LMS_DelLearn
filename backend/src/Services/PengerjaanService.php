@@ -1090,11 +1090,26 @@ final class PengerjaanService
         return $daftar;
     }
 
-    /** Kunci rahasia pengerjaan: dibuat otomatis sekali (32 byte acak) di storage/rahasia — tidak masuk Git. */
+    /**
+     * Kunci rahasia pengerjaan: dibuat otomatis sekali (32 byte acak) di storage/rahasia — tidak masuk Git.
+     * Deployment container (Vercel): diambil dari environment KUNCI_PENGERJAAN agar SAMA di semua instance dan
+     * tidak hilang saat container dimulai ulang (kunci berbeda per instance = token pengerjaan ditolak acak).
+     */
     private function rahasia(): string
     {
         if ($this->rahasia !== null) {
             return $this->rahasia;
+        }
+        $c = dellearn_config();
+        $dariEnv = trim((string) $c['KUNCI_PENGERJAAN']);
+        if ($dariEnv !== '') {
+            if (!preg_match('/^[0-9a-f]{64,}$/i', $dariEnv)) {
+                throw new RuntimeException('KUNCI_PENGERJAAN harus berupa minimal 64 karakter heksadesimal.');
+            }
+            return $this->rahasia = $dariEnv;
+        }
+        if ($c['DEPLOY_SERVERLESS'] === '1') {
+            throw new RuntimeException('DEPLOY_SERVERLESS=1 mewajibkan environment KUNCI_PENGERJAAN.');
         }
         $folder = dirname(__DIR__, 2) . '/storage/rahasia';
         $file = $folder . '/kunci_pengerjaan.key';

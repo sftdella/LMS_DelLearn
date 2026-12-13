@@ -12,7 +12,7 @@ namespace DelLearn\Core;
  */
 final class Response
 {
-    /** @var array{path: string, mime: string, nama: string, unduh: bool}|null */
+    /** @var array{path: string, mime: string, nama: string, unduh: bool, aliran?: resource, ukuran?: int|null}|null */
     private ?array $berkas = null;
 
     /** @param array<string, string> $headers */
@@ -39,6 +39,17 @@ final class Response
     {
         $r = new self(200, []);
         $r->berkas = ['path' => $path, 'mime' => $mime, 'nama' => $nama, 'unduh' => $unduh];
+        return $r;
+    }
+
+    /**
+     * Isi berkas dari stream (Vercel Blob privat) — dialirkan potong demi potong, tidak dimuat utuh ke memori.
+     * @param resource $aliran
+     */
+    public static function berkasAliran($aliran, ?int $ukuran, string $mime, string $nama, bool $unduh): self
+    {
+        $r = new self(200, []);
+        $r->berkas = ['path' => '', 'mime' => $mime, 'nama' => $nama, 'unduh' => $unduh, 'aliran' => $aliran, 'ukuran' => $ukuran];
         return $r;
     }
 
@@ -79,14 +90,17 @@ final class Response
     private function kirimBerkas(): void
     {
         $b = $this->berkas;
-        $ukuran = (int) filesize($b['path']);
+        $aliran = $b['aliran'] ?? null;
+        $ukuran = $aliran !== null ? ($b['ukuran'] ?? null) : (int) filesize($b['path']);
         // Nama file aman untuk header: versi ASCII + versi UTF-8 (RFC 5987)
         $ascii = preg_replace('/[^A-Za-z0-9._ -]/', '_', $b['nama']) ?: 'berkas';
         $jenis = $b['unduh'] ? 'attachment' : 'inline';
         header_remove('X-Powered-By');
         http_response_code(200);
         header('Content-Type: ' . $b['mime']);
-        header('Content-Length: ' . $ukuran);
+        if ($ukuran !== null) {
+            header('Content-Length: ' . $ukuran);
+        }
         header("Content-Disposition: {$jenis}; filename=\"{$ascii}\"; filename*=UTF-8''" . rawurlencode($b['nama']));
         header('X-Content-Type-Options: nosniff');           // tidak pernah ditafsirkan sebagai HTML/skrip
         header('X-Frame-Options: SAMEORIGIN');               // boleh ditampilkan di halaman DelLearn sendiri
@@ -95,6 +109,11 @@ final class Response
         // PDF memakai penampil bawaan browser; gambar tidak butuh apa pun selain dirinya
         header($b['mime'] === 'application/pdf' ? "Content-Security-Policy: frame-ancestors 'self'"
             : "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'");
+        if ($aliran !== null) {
+            fpassthru($aliran);
+            fclose($aliran);
+            return;
+        }
         readfile($b['path']);
     }
 }

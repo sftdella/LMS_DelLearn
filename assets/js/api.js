@@ -54,6 +54,11 @@
         } catch (error) {
             return hasilGagal(0, PESAN_JARINGAN);
         }
+        // Batas ukuran request platform hosting (mis. Vercel ±4,5 MB) ditolak sebelum sampai ke PHP → bukan JSON
+        if (res.status === 413) {
+            const pesan413 = 'Ukuran file melebihi batas unggah server online (sekitar 4 MB). Perkecil atau kompres file, lalu coba lagi.';
+            return hasilGagal(413, pesan413, { file: pesan413 });
+        }
         let json = null;
         try {
             json = await res.json();

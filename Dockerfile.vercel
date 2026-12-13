@@ -1,0 +1,46 @@
+# DelLearn LMS — image container untuk Vercel (Container Runtime, beta) memakai FrankenPHP.
+# Satu container melayani frontend statis DAN API PHP pada satu domain/origin yang sama
+# (URL API frontend tetap .../backend/public/..., cookie session & CSRF tetap same-origin, tanpa CORS).
+#
+# Nama "Dockerfile.vercel" membuat Vercel memakai preset Container walau mendeteksi framework lain.
+# Uji lokal (perlu Docker Desktop):
+#   docker build -f Dockerfile.vercel -t dellearn-vercel .
+#   docker run --rm -p 8080:80 --env-file deploy/env.lokal-docker dellearn-vercel
+#   (buat deploy/env.lokal-docker dari deploy/contoh-env-docker.txt; file itu tidak boleh di-commit)
+#
+# HANYA file yang dibutuhkan yang disalin ke image. database/, docs/, backend/tests/, backend/storage/,
+# backend/.env, .git, dan file internal lain TIDAK pernah masuk image (lihat juga .dockerignore).
+
+# PHP 8.4 dipatok: PHP 8.5 menandai beberapa konstanta/variabel lama sebagai usang (deprecated)
+FROM dunglas/frankenphp:1-php8.4-alpine
+
+# Ekstensi tambahan yang dipakai DelLearn. mbstring, fileinfo, session, json, openssl, ctype sudah bawaan image.
+#  - pdo_mysql : koneksi MySQL (PDO)
+#  - zip       : pemeriksaan isi DOCX (ZipArchive) pada upload tugas
+# getimagesize() bagian dari ekstensi standard (tidak butuh gd).
+RUN install-php-extensions pdo_mysql zip \
+    && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
+
+COPY Caddyfile /etc/caddy/Caddyfile
+
+WORKDIR /app
+# Frontend publik
+COPY index.html layout.html ./
+COPY assets ./assets
+COPY pages ./pages
+# Backend: hanya front controller, kode aplikasi, dan konfigurasi (tanpa .env, storage, tests)
+COPY backend/public/index.php ./backend/public/index.php
+COPY backend/src ./backend/src
+# db-ca.pem (opsional) = sertifikat CA PUBLIK penyedia database untuk koneksi TLS (DB_SSL_CA=config/db-ca.pem)
+COPY backend/config ./backend/config
+
+# Bawaan aman untuk Vercel. Nilai rahasia (DB_*, BLOB_READ_WRITE_TOKEN, KUNCI_PENGERJAAN) TIDAK ditulis di sini:
+# diisi di Vercel → Project → Settings → Environment Variables.
+ENV PORT=80 \
+    APP_ENV=production \
+    DEPLOY_SERVERLESS=1 \
+    SESSION_DRIVER=database \
+    STORAGE_DRIVER=blob \
+    TRUST_PROXY=1
+
+CMD ["frankenphp", "run", "--config", "/etc/caddy/Caddyfile"]

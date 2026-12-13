@@ -1,0 +1,27 @@
+# Contoh environment untuk menguji image Docker DelLearn di komputer sendiri.
+# 1. Salin file ini menjadi deploy/env.lokal-docker   (nama itu diabaikan Git & Docker — JANGAN di-commit)
+# 2. Isi nilainya, lalu:
+#      docker build -f Dockerfile.vercel -t dellearn-vercel .
+#      docker run --rm -p 8080:80 --env-file deploy/env.lokal-docker dellearn-vercel
+# 3. Buka http://localhost:8080/  dan  http://localhost:8080/backend/public/health
+#
+# Baris berawalan # diabaikan. Jangan memberi tanda kutip pada nilai.
+
+APP_ENV=production
+APP_TIMEZONE=Asia/Jakarta
+
+# Database. Dari dalam Docker Desktop, MySQL XAMPP di komputer ini dicapai lewat host.docker.internal
+# (user dellearn_app harus diizinkan dari host tersebut). Untuk database online isi host/port/user penyedia.
+DB_HOST=host.docker.internal
+DB_PORT=3306
+DB_NAME=
+DB_USER=
+DB_PASS=
+DB_CHARSET=utf8mb4
+# DB_SSL_CA=config/db-ca.pem
+
+# Wajib pada mode container (Dockerfile.vercel sudah mengisi DEPLOY_SERVERLESS=1, SESSION_DRIVER=database,
+# STORAGE_DRIVER=blob, TRUST_PROXY=1):
+BLOB_READ_WRITE_TOKEN=
+KUNCI_PENGERJAAN=
+SESSION_IDLE_MINUTES=120

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DelLearn\Services;
 
 use DelLearn\Core\HttpException;
+use DelLearn\Core\PenyimpananBlob;
 use DelLearn\Core\Request;
 use DelLearn\Core\Response;
 use DelLearn\Repositories\BerkasRepository;
@@ -95,6 +96,22 @@ final class BerkasService
 
         // Simpan: storage/uploads/YYYY/MM/<acak>.<ekstensi dari server>
         $relatif = date('Y') . '/' . date('m') . '/' . bin2hex(random_bytes(16)) . '.' . self::MIME_SAH[$mime];
+        if (self::pakaiBlob()) {
+            // Vercel Blob privat: isi diunggah dari file sementara yang SUDAH lolos pemeriksaan di atas
+            $blob = PenyimpananBlob::dariKonfigurasi();
+            $sha = hash_file('sha256', $f['tmp']);
+            $blob->simpan($relatif, $f['tmp'], $mime);
+            try {
+                $id = $this->berkas->tambah($nama, $relatif, $mime, $ukuran, $sha, (int) $user['id']);
+            } catch (Throwable $e) {
+                try {
+                    $blob->hapus($relatif);   // metadata gagal disimpan → isi berkas tidak ditinggalkan
+                } catch (Throwable) {
+                }
+                throw $e;
+            }
+            return self::format($this->berkas->cari($id));
+        }
         $tujuanPath = self::folder() . '/' . $relatif;
         if (!is_dir(dirname($tujuanPath)) && !mkdir(dirname($tujuanPath), 0750, true) && !is_dir(dirname($tujuanPath))) {
             throw new RuntimeException('Folder penyimpanan berkas tidak dapat dibuat.');
@@ -119,12 +136,24 @@ final class BerkasService
             throw $b === null && $user['role'] === 'admin' ? HttpException::notFound('Berkas tidak ditemukan.')
                 : HttpException::forbidden('Anda tidak memiliki akses ke berkas ini.');
         }
-        $path = $b['path_simpan'] !== null ? self::folder() . '/' . $b['path_simpan'] : null;
-        if ($path === null || !isset(self::MIME_SAH[$b['mime']]) || !is_file($path)) {
+        if ($b['path_simpan'] === null || !isset(self::MIME_SAH[$b['mime']])) {
             throw HttpException::notFound('Isi berkas tidak tersedia.');
         }
         // DOCX tidak dapat ditampilkan browser → selalu diunduh
-        return Response::berkas($path, $b['mime'], $b['nama_asli'], $unduh || $b['mime'] === self::MIME_DOCX);
+        $sebagaiUnduhan = $unduh || $b['mime'] === self::MIME_DOCX;
+        if (self::pakaiBlob()) {
+            // Hak akses SUDAH diperiksa di atas; isi Blob privat dialirkan lewat server (URL Blob tidak dibuka ke browser)
+            $isi = PenyimpananBlob::dariKonfigurasi()->buka((string) $b['path_simpan']);
+            if ($isi === null) {
+                throw HttpException::notFound('Isi berkas tidak tersedia.');
+            }
+            return Response::berkasAliran($isi[0], $isi[1], $b['mime'], $b['nama_asli'], $sebagaiUnduhan);
+        }
+        $path = self::folder() . '/' . $b['path_simpan'];
+        if (!is_file($path)) {
+            throw HttpException::notFound('Isi berkas tidak tersedia.');
+        }
+        return Response::berkas($path, $b['mime'], $b['nama_asli'], $sebagaiUnduhan);
     }
 
     /**
@@ -235,6 +264,22 @@ final class BerkasService
         $nama = (string) preg_replace('/[\x00-\x1F\x7F]/u', '', $nama);
         $nama = trim($nama, " .");
         return mb_substr($nama !== '' ? $nama : 'berkas', 0, 255);
+    }
+
+    /**
+     * lokal (bawaan, XAMPP: folder STORAGE_PATH) atau blob (Vercel Blob privat). Pada DEPLOY_SERVERLESS=1 disk
+     * container tidak permanen → penyimpanan lokal ditolak tegas agar berkas tidak hilang diam-diam.
+     */
+    public static function pakaiBlob(): bool
+    {
+        $c = dellearn_config();
+        if ($c['STORAGE_DRIVER'] === 'blob') {
+            return true;
+        }
+        if ($c['DEPLOY_SERVERLESS'] === '1') {
+            throw new RuntimeException('DEPLOY_SERVERLESS=1 mewajibkan STORAGE_DRIVER=blob.');
+        }
+        return false;
     }
 
     /** Folder isi berkas: STORAGE_PATH relatif terhadap backend/ atau absolut. */

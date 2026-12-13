@@ -33,6 +33,10 @@ backend/storage/
 *.bak
 *.key
 *.pem
+# Pengecualian: sertifikat CA PUBLIK penyedia database online (bukan kunci privat) — dibutuhkan image Vercel
+!backend/config/db-ca.pem
+# File env lokal untuk uji Docker (berisi kredensial)
+deploy/env.*
 *.zip
 *.csv
 

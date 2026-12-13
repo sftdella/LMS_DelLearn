@@ -1,0 +1,21 @@
+# Isi build context Docker (docker build -f Dockerfile.vercel .).
+# Dockerfile.vercel hanya menyalin file tertentu; daftar ini lapisan pengaman kedua agar rahasia,
+# data lokal, dan dokumen internal tidak ikut terkirim ke builder.
+.git
+.claude
+.vscode
+backend/.env
+backend/storage
+backend/tests
+database
+docs
+deploy/*.env
+deploy/env.*
+*.log
+*.bak
+*.zip
+*.sql
+*.key
+*.pem
+# Pengecualian: sertifikat CA publik database online (bukan kunci privat)
+!backend/config/db-ca.pem

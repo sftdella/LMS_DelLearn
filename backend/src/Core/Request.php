@@ -184,16 +184,43 @@ final class Request
     /**
      * Alamat IP pengirim dari koneksi langsung (REMOTE_ADDR). Header X-Forwarded-For SENGAJA diabaikan:
      * dapat dipalsukan klien, sehingga pembatas login per IP mudah dilewati.
+     *
+     * Pengecualian: TRUST_PROXY=1 (deployment Vercel). Container hanya dapat dicapai lewat proxy Vercel, yang
+     * MENIMPA header X-Real-IP / X-Forwarded-For dengan IP klien asli — tanpa ini semua pengguna terlihat
+     * ber-IP sama (IP proxy) dan pembatas login per IP akan mengunci semua orang.
      */
     public function ip(): string
     {
-        $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
-        return filter_var($ip, FILTER_VALIDATE_IP) ? strtolower($ip) : 'tidak-diketahui';
+        return self::ipKlien();
     }
 
     public function isHttps(): bool
     {
+        return self::koneksiHttps();
+    }
+
+    public static function ipKlien(): string
+    {
+        $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
+        if (self::percayaProxy()) {
+            $dariProxy = trim((string) ($_SERVER['HTTP_X_REAL_IP'] ?? explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''))[0]));
+            if (filter_var($dariProxy, FILTER_VALIDATE_IP)) {
+                $ip = $dariProxy;
+            }
+        }
+        return filter_var($ip, FILTER_VALIDATE_IP) ? strtolower($ip) : 'tidak-diketahui';
+    }
+
+    /** HTTPS langsung, atau (TRUST_PROXY=1) HTTPS yang diakhiri proxy Vercel lalu diteruskan ke container lewat HTTP. */
+    public static function koneksiHttps(): bool
+    {
         return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-            || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443;
+            || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443
+            || (self::percayaProxy() && strtolower(trim(explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0])) === 'https');
+    }
+
+    private static function percayaProxy(): bool
+    {
+        return (dellearn_config()['TRUST_PROXY'] ?? '0') === '1';
     }
 }
